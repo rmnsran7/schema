@@ -16,7 +16,17 @@
       "Bash(find \"E:\\\\gis_projects\\\\gdb-mapper\" -iname \"*.gdb\" -maxdepth 5 2>/dev/null; find / -maxdepth 3 -iname \"*.gdb\" 2>/dev/null | head; find \"$HOME\" -maxdepth 4 -iname \"*.gdb\" 2>/dev/null | head; find \"C:\\\\Users\\\\fract\" -maxdepth 4 -iname \"*.gdb\" 2>/dev/null | head)",
       "Bash(\".venv/Scripts/python.exe\" -m pip install --quiet numpy)",
       "Bash(\".venv/Scripts/python.exe\" scripts/make_sample_gdb.py)",
-      "Bash(\".venv/Scripts/python.exe\" -c \"import shapely; print\\(shapely.__version__\\)\")"
+      "Bash(\".venv/Scripts/python.exe\" -c \"import shapely; print\\(shapely.__version__\\)\")",
+      "Bash(.venv/Scripts/python.exe -c \"import pyogrio; print\\(pyogrio.__version__\\)\")",
+      "Bash(.venv/Scripts/python.exe -c \"import osgeo\")",
+      "Bash(.venv/Scripts/python.exe -c \"import pyogrio; print\\(pyogrio.list_layers\\('test_data/sample.gdb'\\)\\)\")",
+      "Bash(.venv/Scripts/python.exe -c \"import pyogrio, duckdb, pyarrow, pandas; print\\('pyogrio', pyogrio.__version__\\); print\\('duckdb', duckdb.__version__\\); print\\('pyarrow', pyarrow.__version__\\)\")",
+      "Bash(.venv/Scripts/python.exe -c \"import pyarrow; print\\(pyarrow.__version__\\)\")",
+      "Bash(.venv/Scripts/python.exe -c \"import pyarrow.compute as pc; print\\([n for n in dir\\(pc\\) if 'strf' in n or 'strp' in n or 'join' in n or 'split' in n]\\)\")",
+      "Bash(.venv/Scripts/python.exe -)",
+      "Bash(.venv/Scripts/python.exe --version)",
+      "Bash(.venv/Scripts/python.exe -m backend.project)",
+      "Bash(\".venv/Scripts/python.exe\" -m backend.project)"
     ]
   }
 }
