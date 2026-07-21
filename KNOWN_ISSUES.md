@@ -85,3 +85,43 @@ bundled inside pyogrio 0.13.0 in this venv (`pyogrio.__gdal_version__`).
   `AddFieldDomain`). Written to the documented GDAL Python API and code
   reviewed, but osgeo cannot be installed here (see top of this file), so
   it has never executed. Re-test if osgeo ever becomes available.
+
+## Chunk 10 (frontend) fix
+
+Manual browser testing turned up a real bug: in "new" target mode, the
+target gdb_path text input only wrote into `project.target.gdb_path` at the
+moment `startNewLayer()` ran (i.e. when "New layer…" was clicked). Editing
+the path afterward only updated local UI state, not the project — and the
+only way to force a re-sync (re-clicking "New layer…") unconditionally
+rebuilt `target.schema.fields` from the source schema, silently discarding
+any custom field edits made in between. Fixed by live-syncing
+`project.target.gdb_path` on every keystroke while `target.mode === "new"`,
+so no re-click (and no destructive reset) is ever needed. Verified via
+browser automation: typing into the path field now fires `/api/validate`
+automatically, and a customized field list survives further path edits.
+
+## Chunk 11 (integration pass) results
+
+Ran the full pipeline against `test_data/sample.gdb` (synthetic fixture,
+no real ArcGIS-produced .gdb was available) via the live HTTP API:
+open source -> validate (a project mixing a direct passthrough, a
+trim->upper chain, a float64->int32 cast, and a domain_map all together)
+-> preview (verified every intermediate value by hand) -> export -> read
+back with pyogrio -> save project -> restart the server (fresh process,
+empty caches) -> list/load the saved project -> re-export. All stages
+passed; see the session for exact values checked.
+
+One finding, not a bug: `GDAL:OGR:width` on a text field is schema
+metadata only on this write path — OpenFileGDB does not truncate
+overlong string values at write time just because a narrower width is
+declared. The app's own TEXT_TRUNCATION validation warning is therefore
+the only truncation signal; the exporter intentionally does not
+truncate strings itself (contract doesn't ask for it, and doing so
+silently would hide data loss rather than surface it).
+
+**Not done**: opening the exported .gdb in ArcGIS Pro or QGIS to
+visually confirm geometry/CRS/field types/aliases/domains, per
+BUILD_PLAN.md's explicit instruction that chunks 10 and 11 get a human
+check rather than self-certification. Everything checked here was done
+programmatically (pyogrio readback + browser automation); a real GIS
+desktop app was not available in this environment.
