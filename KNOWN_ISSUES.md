@@ -41,3 +41,47 @@ Note: LANE_COUNT was intended as a nullable int32 field but pyogrio wrote it
 as text (OFTString) because the source numpy array was object-dtype (needed
 to hold None). Not fixed since it's a throwaway dev fixture, not shipped
 code — SPEED_CODE covers the int32 case and ROAD_NAME covers nullable text.
+
+## Exporter (Chunk 7): GDAL/pyogrio write-path findings
+
+All findings below were established empirically against the GDAL 3.12.4
+bundled inside pyogrio 0.13.0 in this venv (`pyogrio.__gdal_version__`).
+
+- **Field width/alias/nullable DO work through pure pyogrio** — no osgeo
+  needed. GDAL's `OGRLayer::CreateFieldFromArrowSchema` honors per-field
+  Arrow schema metadata keys `GDAL:OGR:width`, `GDAL:OGR:alternative_name`,
+  `GDAL:OGR:nullable`, `GDAL:OGR:default`, `GDAL:OGR:domain_name` when
+  `pyogrio.write_arrow` creates the layer (first batch, `append=False`).
+  Verified by writing and then grepping the output gdb's system-table XML
+  definition (`a00000004.gdbtable`) for `<Length>`, `AliasName`,
+  `<IsNullable>` — pyogrio's `read_info` does not expose width/alias, so
+  that XML grep is currently the only osgeo-free way to verify them.
+  Consequence: the per-feature ogr fallback write path that BUILD_PLAN.md
+  offered as a contingency is unnecessary and was intentionally NOT
+  implemented; `pyogrio.write_arrow` is the exporter's single write path.
+- **String defaults are dropped** by the OpenFileGDB driver on this arrow
+  write path: `GDAL:OGR:default` = `7` on an int32 field persists as
+  `<DefaultValue>7</DefaultValue>`, but `'zzz'` (OGR SQL quoting) and bare
+  `zzz` on a string field both silently vanish. exporter.py still sets the
+  key and emits a warning for text/guid fields with defaults.
+- **`GDAL:OGR:domain_name` referencing a domain that doesn't exist in the
+  gdb is silently ignored** (no error, no domain reference written). So
+  domain creation (osgeo-only, `gdal.Dataset.AddFieldDomain`) must happen
+  BEFORE the first `write_arrow` call creates the layer — exporter.py does
+  domains first for this reason. With osgeo absent (this venv), fields keep
+  the metadata key but end up with no domain, matching the "domains skipped
+  (gdal not installed)" warning.
+- **Appending works as needed**: `write_arrow(..., append=True)` appends
+  batches to an existing OpenFileGDB layer; writing a *different* layer
+  name with `append=False` into an existing .gdb adds a second layer
+  (does not clobber the dataset); appending a table containing only a
+  subset of the layer's fields fills the missing fields with NULL and
+  matches columns by name. All verified by execution.
+- **Untested-by-execution osgeo path**: `backend/exporter.py::_ensure_domains`
+  (create gdb via `ogr.GetDriverByName("OpenFileGDB").CreateDataSource` if
+  missing, reopen with `gdal.OpenEx(..., OF_VECTOR | OF_UPDATE)` — the
+  domain API lives on `gdal.Dataset`, not `ogr.DataSource` — then
+  `ogr.CreateCodedFieldDomain` / `ogr.CreateRangeFieldDomain` +
+  `AddFieldDomain`). Written to the documented GDAL Python API and code
+  reviewed, but osgeo cannot be installed here (see top of this file), so
+  it has never executed. Re-test if osgeo ever becomes available.
