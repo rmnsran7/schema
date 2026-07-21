@@ -1,0 +1,8 @@
+pyogrio
+gdal
+pyarrow
+duckdb
+fastapi
+uvicorn[standard]
+pandas
+pydantic>=2
