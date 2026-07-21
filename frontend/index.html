@@ -1160,22 +1160,69 @@ function App() {
 
   function startNewLayer() {
     const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
-    const allDomains = (sourceSchema && sourceSchema.domains) || [];
+    // When an existing target layer is selected, the new layer's schema is
+    // the UNION of that layer's fields and the source layer's fields
+    // (deduped by case-insensitive name, target's definition wins). All
+    // fields are included by default; the ✕ button in the editor excludes
+    // one (and drops its edges). Unmapped fields that have a same-named
+    // source field get an automatic passthrough edge so their data copies
+    // over as-is; existing user mappings (matched fields) are kept.
+    const tmplLayer = (project.target.mode === "existing" && targetSchema)
+      ? targetSchema.layers.find((l) => l.name === project.target.layer)
+      : null;
+    const srcDomains = (sourceSchema && sourceSchema.domains) || [];
+    const tgtDomains = ((targetSchema && targetSchema.domains) || [])
+      .filter((d) => !srcDomains.some((s) => s.name === d.name));
+    const allDomains = srcDomains.concat(tgtDomains);
     updateProject((p) => {
       p.target.mode = "new";
       p.target.gdb_path = p.target.gdb_path || tgtPathInput;
-      const name = p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer");
+      const name = tmplLayer
+        ? tmplLayer.name + "_merged"
+        : (p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer"));
       p.target.layer = name;
+
+      const merged = tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [];
+      const seen = {};
+      merged.forEach((f) => { seen[f.name.toLowerCase()] = true; });
+      (srcLayer ? srcLayer.fields : []).forEach((f) => {
+        if (!seen[f.name.toLowerCase()]) {
+          merged.push(JSON.parse(JSON.stringify(f)));
+          seen[f.name.toLowerCase()] = true;
+        }
+      });
+
       p.target.schema = {
         name,
-        geometry_type: srcLayer ? srcLayer.geometry_type : "None",
-        crs: srcLayer ? srcLayer.crs : "",
+        geometry_type: srcLayer ? srcLayer.geometry_type : (tmplLayer ? tmplLayer.geometry_type : "None"),
+        crs: srcLayer ? srcLayer.crs : (tmplLayer ? tmplLayer.crs : ""),
         feature_count: 0,
-        fields: srcLayer ? JSON.parse(JSON.stringify(srcLayer.fields)) : [],
+        fields: merged,
       };
       const used = {};
       p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
       p.target.domains = allDomains.filter((d) => used[d.name]);
+
+      autoMapByName(p, srcLayer);
+    });
+  }
+
+  // Create a direct passthrough edge for every target-schema field that has
+  // no incoming edge yet and whose name matches a source field
+  // (case-insensitive). Existing mappings are never touched.
+  function autoMapByName(p, srcLayer) {
+    if (!srcLayer || !p.target.schema) return;
+    const srcByLower = {};
+    srcLayer.fields.forEach((f) => { srcByLower[f.name.toLowerCase()] = f.name; });
+    const mappedTargets = {};
+    p.edges.forEach((ed) => {
+      if (ed.to && ed.to.indexOf("tgt:") === 0) mappedTargets[ed.to.slice(4)] = true;
+    });
+    p.target.schema.fields.forEach((f) => {
+      if (mappedTargets[f.name]) return;
+      const srcName = srcByLower[f.name.toLowerCase()];
+      if (!srcName) return;
+      p.edges.push({ id: nextId(p.edges, "e"), from: "src:" + srcName, to: "tgt:" + f.name });
     });
   }
 
@@ -1575,7 +1622,16 @@ function App() {
               ))}
             </select>
           )}
-          <button onClick={startNewLayer} title="Define a brand-new target layer schema">New layer…</button>
+          <button onClick={startNewLayer} title="Build a new target layer: union of the selected existing layer's fields and the source fields, auto-mapped by name">New layer…</button>
+          {project.target.mode === "new" ? (
+            <button
+              title="Create passthrough edges for unmapped target fields that match a source field by name"
+              onClick={() => {
+                const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
+                updateProject((p) => autoMapByName(p, srcLayer));
+              }}
+            >Auto-map</button>
+          ) : null}
         </div>
 
         <div className="grp">

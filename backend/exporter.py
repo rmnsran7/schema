@@ -166,7 +166,7 @@ def _ensure_domains(gdb_path: Path, domains: list[DomainSchema], warnings: list[
     try:
         from osgeo import gdal, ogr  # type: ignore
     except ImportError:
-        warnings.append("domains skipped (gdal not installed)")
+        _ensure_domains_arcpy(gdb_path, domains, warnings)
         return
 
     gdal.UseExceptions()
@@ -231,6 +231,53 @@ def _ensure_domains(gdb_path: Path, domains: list[DomainSchema], warnings: list[
             ds = None  # close/flush
     except Exception as ex:  # pragma: no cover - not exercised without osgeo
         warnings.append(f"gdal: domain creation failed: {ex}")
+
+
+def _ensure_domains_arcpy(gdb_path: Path, domains: list[DomainSchema], warnings: list[str]) -> None:
+    """Second-tier fallback for domain creation when osgeo is missing: shell
+    out to ArcGIS Pro's arcpy (backend/arcpy_bridge.py). Degrades to the
+    original "domains skipped" warning when ArcGIS Pro isn't installed.
+    NOT execution-tested in this dev venv (no ArcGIS Pro here) — see
+    KNOWN_ISSUES.md."""
+    from backend import arcpy_bridge
+
+    if not arcpy_bridge.is_available():
+        warnings.append("domains skipped (gdal not installed)")
+        return
+    try:
+        warnings.extend(
+            arcpy_bridge.create_domains(str(gdb_path), [d.model_dump() for d in domains])
+        )
+        warnings.append("domains created via arcpy fallback (gdal not installed)")
+    except Exception as ex:
+        warnings.append(f"domains skipped (gdal not installed; arcpy fallback failed: {ex})")
+
+
+def _post_assign_domains_arcpy(
+    gdb_path: Path, layer: str, write_fields: list[FieldSchema], warnings: list[str]
+) -> None:
+    """After the layer is written, bind field->domain via arcpy when osgeo is
+    absent. With osgeo present the GDAL:OGR:domain_name metadata handles this
+    at layer creation; the arcpy-created-domain + pyogrio-write combination is
+    unverified on real GDAL builds, so an idempotent AssignDomainToField pass
+    makes the binding certain. No-op unless fields declare domains, osgeo is
+    missing, and ArcGIS Pro is available."""
+    field_domains = {f.name: f.domain for f in write_fields if f.domain}
+    if not field_domains:
+        return
+    try:
+        import osgeo  # type: ignore # noqa: F401
+        return
+    except ImportError:
+        pass
+    from backend import arcpy_bridge
+
+    if not arcpy_bridge.is_available():
+        return
+    try:
+        warnings.extend(arcpy_bridge.assign_domains(str(gdb_path), layer, field_domains))
+    except Exception as ex:
+        warnings.append(f"arcpy: domain assignment failed: {ex}")
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +491,9 @@ def export(
             empty_cols = [pa.array([], type=f.type) for f in out_schema]
             _write(pa.Table.from_arrays(empty_cols, schema=out_schema), append=False)
             print(f"written 0 / {expected}", flush=True)
+
+    if target.mode == "new":
+        _post_assign_domains_arcpy(target_path, target.layer, write_fields, warnings)
 
     return {"ok": True, "written": total, "warnings": warnings}
 

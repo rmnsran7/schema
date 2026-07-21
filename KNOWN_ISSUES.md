@@ -125,3 +125,50 @@ BUILD_PLAN.md's explicit instruction that chunks 10 and 11 get a human
 check rather than self-certification. Everything checked here was done
 programmatically (pyogrio readback + browser automation); a real GIS
 desktop app was not available in this environment.
+
+## arcpy fallback (owner-approved CLAUDE.md amendment, 2026-07-20)
+
+`backend/arcpy_bridge.py` shells out to ArcGIS Pro's bundled
+`arcgispro-py3\python.exe` (never imports arcpy into this venv) to cover
+the two osgeo-only feature areas when osgeo is missing:
+- schema_reader: domains + aliases/nullable/default/domain-assignment
+  (warning becomes "gdal not installed: using arcpy fallback for
+  aliases/domains").
+- exporter: domain creation before layer write, plus an idempotent
+  AssignDomainToField pass after writing (belt-and-braces, since
+  arcpy-created domains + GDAL:OGR:domain_name metadata binding is
+  unverified).
+
+Interpreter discovery: ARCGIS_PRO_PYTHON env var, else the standard
+Program Files / per-user install paths. **Untested-by-execution in this
+dev environment** (no ArcGIS Pro here — same convention as the osgeo
+paths): verified only that every fallback degrades to the exact pre-arcpy
+behavior when ArcGIS Pro is absent. First run on a machine with ArcGIS
+Pro should sanity-check `python -m backend.arcpy_bridge <some.gdb>`.
+Expect each arcpy call to take several seconds (cold arcpy import).
+
+## Merge-fields workflow (added at owner request)
+
+"New layer…" now builds the target schema as the UNION of the selected
+existing target layer's fields and the source layer's fields (deduped by
+case-insensitive name, target definition wins), names it
+"<targetlayer>_merged", auto-creates passthrough edges for every
+name-matched unmapped field (existing user mappings are preserved), and
+leaves unmatched template fields NULL-filled (with an export warning).
+The ✕ button on a field row excludes it (and drops its edges); "Auto-map"
+re-runs name matching after manual edits. Verified end-to-end in the
+browser against test_data/template.gdb (scripts/make_template_gdb.py).
+
+## Dev-harness note: phantom /api/export requests during browser testing
+
+While testing in Claude Code's embedded browser pane, POST /api/export
+requests reached the server without the page sending them (fetch-spy in
+the page proved the page was idle; the export confirm dialog never left
+its idle state). Root cause: the embedded pane's network layer replays
+previously recorded requests when the pane reloads — visible as repeated
+identical request batches in its network log. NOT an app bug: with the
+spy installed and no pane reloads, opening the export confirm dialog
+sends nothing, and the only export fetch ever observed traces to
+runExport (the "Run export" button handler). If a layer ever appears
+unexpectedly during similar embedded-browser testing, suspect the
+harness, and test with a normal browser before debugging the app.

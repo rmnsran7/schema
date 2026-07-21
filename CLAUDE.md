@@ -15,12 +15,19 @@ field-mapping UI with live validation.
 
 HARD CONSTRAINTS — never violate these:
 - Python 3.10+, everything installed via pip in a venv. NO admin rights, NO
-  conda, NO Node.js, NO build step, NO Docker, NO ArcPy, NO Esri software.
+  conda, NO Node.js, NO build step, NO Docker, NO Esri software as a
+  DEPENDENCY. (Amended 2026-07-20, owner-approved: arcpy MAY be used as an
+  optional runtime FALLBACK, never imported into this venv — only invoked by
+  shelling out to ArcGIS Pro's bundled arcgispro-py3 python via
+  backend/arcpy_bridge.py, and only for domain/alias read+write when osgeo is
+  missing. The app must remain fully functional with neither osgeo nor
+  ArcGIS Pro installed.)
 - Allowed packages ONLY: pyogrio, gdal (osgeo), pyarrow, duckdb, fastapi,
   uvicorn, pandas, pydantic (v2). Standard library is fine. Nothing else.
 - gdal (osgeo) may be unavailable at runtime. All code that imports osgeo must
-  degrade gracefully: wrap the import, and if missing, skip domain read/write
-  and emit a warning instead of crashing.
+  degrade gracefully: wrap the import, and if missing, fall back to the arcpy
+  bridge when ArcGIS Pro is present, else skip domain read/write and emit a
+  warning instead of crashing.
 - Frontend is ONE static HTML file using React 18 UMD + ReactFlow UMD +
   Babel-standalone from a CDN (unpkg or jsdelivr), served by FastAPI. No
   bundler, no npm.

@@ -219,6 +219,52 @@ def _convert_ogr_domain(fd: Any) -> DomainSchema | None:
     return DomainSchema(name=name, kind="coded", field_type=field_type, coded_values={}, range=None)
 
 
+def _read_via_arcpy(
+    gdb_path: Path, layers_by_name: dict[str, LayerSchema]
+) -> tuple[list[DomainSchema], list[str]]:
+    """Fallback used when osgeo is missing: read domains + field metadata via
+    ArcGIS Pro's arcpy (subprocess bridge, see backend/arcpy_bridge.py). When
+    ArcGIS Pro isn't installed either, degrade to the original warning.
+    """
+    from backend import arcpy_bridge
+
+    if not arcpy_bridge.is_available():
+        return [], ["gdal not installed: aliases/domains unavailable"]
+    try:
+        meta = arcpy_bridge.read_gdb_metadata(str(gdb_path))
+    except Exception as ex:
+        return [], [
+            "gdal not installed: aliases/domains unavailable "
+            f"(arcpy fallback also failed: {ex})"
+        ]
+
+    warnings = ["gdal not installed: using arcpy fallback for aliases/domains"]
+    domains: list[DomainSchema] = []
+    for d in meta.get("domains", []):
+        try:
+            domains.append(DomainSchema.model_validate(d))
+        except Exception as ex:
+            warnings.append(f"arcpy: skipped malformed domain {d.get('name')!r}: {ex}")
+
+    for layer_name, layer_schema in layers_by_name.items():
+        fmeta = meta.get("layers", {}).get(layer_name)
+        if not fmeta:
+            continue
+        if "__error__" in fmeta:
+            warnings.append(f"arcpy: fields of layer {layer_name!r}: {fmeta['__error__']}")
+            continue
+        for fs in layer_schema.fields:
+            info = fmeta.get(fs.name)
+            if not info:
+                continue
+            fs.alias = info.get("alias")
+            fs.nullable = bool(info.get("nullable", True))
+            fs.default = info.get("default")
+            fs.domain = info.get("domain")
+
+    return domains, warnings
+
+
 def _read_domains_and_aliases(
     gdb_path: Path, layers_by_name: dict[str, LayerSchema]
 ) -> tuple[list[DomainSchema], list[str]]:
@@ -230,7 +276,7 @@ def _read_domains_and_aliases(
     alias=None, nullable=True).
     """
     if not _HAS_OGR:
-        return [], ["gdal not installed: aliases/domains unavailable"]
+        return _read_via_arcpy(gdb_path, layers_by_name)
 
     warnings: list[str] = []
     try:
