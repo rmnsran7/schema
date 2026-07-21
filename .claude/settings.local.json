@@ -26,7 +26,15 @@
       "Bash(.venv/Scripts/python.exe -)",
       "Bash(.venv/Scripts/python.exe --version)",
       "Bash(.venv/Scripts/python.exe -m backend.project)",
-      "Bash(\".venv/Scripts/python.exe\" -m backend.project)"
+      "Bash(\".venv/Scripts/python.exe\" -m backend.project)",
+      "Bash(rm -rf cache/*.duckdb)",
+      "Bash(.venv/Scripts/python.exe -m backend.profiler test_data/sample.gdb Roads_Sample)",
+      "Bash(time .venv/Scripts/python.exe -m backend.profiler test_data/sample.gdb Roads_Sample)",
+      "Bash(head -5 /tmp_run2.txt)",
+      "Bash(echo \"exit=$?\")",
+      "Bash(.venv/Scripts/python.exe -m backend.schema_reader test_data/sample.gdb)",
+      "Bash(.venv/Scripts/python.exe -c \"import ast; ast.parse\\(open\\('backend/profiler.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")",
+      "Bash(\".venv/Scripts/python.exe\" -m backend.schema_reader test_data/sample.gdb)"
     ]
   }
 }
