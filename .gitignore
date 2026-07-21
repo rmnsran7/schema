@@ -4,3 +4,4 @@ __pycache__/
 cache/*.duckdb
 projects/*.json
 !projects/.gitkeep
+test_data/

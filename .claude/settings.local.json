@@ -8,7 +8,15 @@
       "Bash(.venv/Scripts/python.exe -c ' *)",
       "Bash(git init *)",
       "Bash(git add *)",
-      "Bash(git commit *)"
+      "Bash(git commit *)",
+      "Bash(\".venv/Scripts/python.exe\" -m pip install --quiet -r requirements.txt)",
+      "Bash(\".venv/Scripts/python.exe\" -m pip install --quiet pyogrio pyarrow duckdb fastapi \"uvicorn[standard]\" pandas pydantic)",
+      "Bash(\".venv/Scripts/python.exe\" -c \"import pyogrio, pyarrow, duckdb, fastapi, uvicorn, pandas, pydantic; print\\('all imports ok'\\)\")",
+      "Bash(\".venv/Scripts/python.exe\" -c \"import osgeo\")",
+      "Bash(find \"E:\\\\gis_projects\\\\gdb-mapper\" -iname \"*.gdb\" -maxdepth 5 2>/dev/null; find / -maxdepth 3 -iname \"*.gdb\" 2>/dev/null | head; find \"$HOME\" -maxdepth 4 -iname \"*.gdb\" 2>/dev/null | head; find \"C:\\\\Users\\\\fract\" -maxdepth 4 -iname \"*.gdb\" 2>/dev/null | head)",
+      "Bash(\".venv/Scripts/python.exe\" -m pip install --quiet numpy)",
+      "Bash(\".venv/Scripts/python.exe\" scripts/make_sample_gdb.py)",
+      "Bash(\".venv/Scripts/python.exe\" -c \"import shapely; print\\(shapely.__version__\\)\")"
     ]
   }
 }
