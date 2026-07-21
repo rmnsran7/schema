@@ -1,0 +1,1728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GDB Schema Mapper</title>
+<link rel="stylesheet" href="https://unpkg.com/reactflow@11/dist/style.css">
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/reactflow@11/dist/umd/index.js"></script>
+<script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  :root {
+    --bg: #12151a; --panel: #1a1e26; --panel2: #20252f; --border: #2c3340;
+    --text: #d6dbe4; --muted: #8b94a3; --acc: #4f8ff7;
+    --err: #e5534b; --warn: #d9a13c; --info: #58a6ff; --ok: #4cae63;
+  }
+  * { box-sizing: border-box; }
+  html, body, #root { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: system-ui, "Segoe UI", sans-serif; font-size: 13px;
+    overflow: hidden;
+  }
+  input, select, textarea, button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 7px; font-size: 12px; font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus { outline: 1px solid var(--acc); }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--acc); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: #2b4a80; border-color: #3a5f9e; }
+  button.danger { background: #5a2a28; border-color: #7a3a36; }
+
+  .app { display: flex; flex-direction: column; height: 100%; }
+  .topbar {
+    display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+    padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+    z-index: 20;
+  }
+  .grp { display: flex; gap: 5px; align-items: center; }
+  .grp.right { margin-left: auto; }
+  .lbl { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  input.path { width: 230px; }
+  .relwrap { position: relative; }
+  .menu {
+    position: absolute; top: 28px; left: 0; min-width: 260px; max-height: 300px; overflow: auto;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 5px; z-index: 50;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.5);
+  }
+  .menu .mi { padding: 6px 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 12px; }
+  .menu .mi:hover { background: #2a3140; }
+  .menu .mi .sub { color: var(--muted); font-size: 11px; }
+  .menu .empty { padding: 8px 10px; color: var(--muted); }
+
+  .main { display: flex; flex: 1; min-height: 0; position: relative; }
+  .canvaswrap { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 4px; padding: 5px 8px;
+    background: var(--panel); border-bottom: 1px solid var(--border); align-items: center;
+  }
+  .toolbar .tt { color: var(--muted); font-size: 11px; margin-right: 4px; }
+  .tbtn { padding: 3px 8px; font-size: 12px; background: #232a36; }
+  .rfhost { flex: 1; min-height: 0; }
+
+  .react-flow { background: var(--bg); }
+  .react-flow__controls { background: var(--panel2); border: 1px solid var(--border); box-shadow: none; }
+  .react-flow__controls button { background: var(--panel2); border-bottom: 1px solid var(--border); fill: var(--text); }
+  .react-flow__controls button:hover { background: #2a3140; }
+  .react-flow__attribution { background: transparent; color: #566; }
+  .react-flow__handle { width: 9px; height: 9px; background: var(--acc); border: 1px solid #0d1015; }
+
+  .fnode {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 5px;
+    padding: 5px 9px; width: 190px; position: relative;
+  }
+  .fnode.sel { border-color: var(--acc); box-shadow: 0 0 0 1px var(--acc); }
+  .fnode .fname { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fnode .fmeta { display: flex; gap: 4px; margin-top: 3px; flex-wrap: wrap; }
+  .badge {
+    font-size: 10px; padding: 1px 5px; border-radius: 3px; background: #2a3140; color: var(--muted);
+  }
+  .badge.type { color: #9ec1ff; }
+  .badge.dom { color: #d5b06a; }
+  .badge.nulls { color: #b58cd9; }
+  .badge.req { color: var(--warn); }
+
+  .tnode {
+    background: #242c3d; border: 1px solid #3a4660; border-radius: 6px;
+    padding: 5px 10px; min-width: 130px; position: relative;
+  }
+  .tnode.sel { border-color: var(--acc); box-shadow: 0 0 0 1px var(--acc); }
+  .tnode.sev-error { border-color: var(--err); }
+  .tnode.sev-warning { border-color: var(--warn); }
+  .tnode .tlabel { font-weight: 600; font-size: 12px; }
+  .tnode .tsub { color: var(--muted); font-size: 10px; margin-top: 2px; max-width: 170px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tnode .portlbl { position: absolute; left: 10px; font-size: 9px; color: var(--muted); }
+
+  .sidepanel {
+    width: 330px; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .sidepanel .sphead {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 10px; border-bottom: 1px solid var(--border); font-weight: 600;
+  }
+  .sidepanel .spbody { flex: 1; overflow: auto; padding: 10px; }
+  .xbtn { background: transparent; border: none; color: var(--muted); font-size: 14px; padding: 0 4px; }
+  .xbtn:hover { color: var(--text); }
+
+  .frow { display: flex; gap: 4px; align-items: center; margin-bottom: 5px; }
+  .frow input[type=text] { flex: 1; min-width: 0; }
+  .frow .w60 { width: 60px; }
+  .frow .w80 { width: 84px; }
+  .formrow { margin-bottom: 9px; }
+  .formrow label { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+  .formrow input, .formrow select, .formrow textarea { width: 100%; }
+  textarea.code { font-family: Consolas, "Courier New", monospace; font-size: 12px; min-height: 110px; resize: vertical; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; }
+  .kv .k { color: var(--muted); }
+  .hr { border-top: 1px solid var(--border); margin: 10px 0; }
+  .h2 { font-weight: 600; margin: 8px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); }
+
+  .dmrow { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+  .dmrow .sv { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dmrow .cnt { color: var(--muted); font-size: 10px; }
+  .dmrow select, .dmrow input { width: 120px; }
+
+  .valpanel { background: var(--panel); border-top: 1px solid var(--border); }
+  .valhead {
+    display: flex; gap: 14px; align-items: center; padding: 5px 12px; cursor: pointer; user-select: none;
+  }
+  .valhead .sum { display: flex; gap: 12px; }
+  .valbody { max-height: 200px; overflow: auto; padding: 4px 12px 10px; }
+  .issue {
+    display: flex; gap: 8px; padding: 4px 6px; border-radius: 4px; cursor: pointer; align-items: baseline;
+  }
+  .issue:hover { background: #232a36; }
+  .issue .ic { width: 16px; text-align: center; flex: none; }
+  .issue.error .ic { color: var(--err); }
+  .issue.warning .ic { color: var(--warn); }
+  .issue.info .ic { color: var(--info); }
+  .issue .msg { flex: 1; }
+  .issue .fld { color: #9ec1ff; margin-right: 6px; }
+  .issue .samples { color: var(--muted); font-size: 11px; display: block; margin-top: 2px;
+    font-family: Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sev-err-txt { color: var(--err); } .sev-warn-txt { color: var(--warn); } .sev-info-txt { color: var(--info); }
+
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 100;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    display: flex; flex-direction: column; max-width: 92vw; max-height: 88vh;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+  }
+  .modal.preview { width: 88vw; height: 82vh; }
+  .modal.small { width: 460px; }
+  .mhead { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 600; }
+  .mbody { flex: 1; overflow: auto; padding: 12px 14px; min-height: 0; }
+  .mfoot { display: flex; gap: 8px; justify-content: flex-end; padding: 10px 14px; border-top: 1px solid var(--border); }
+
+  table.grid { border-collapse: collapse; font-size: 12px; width: max-content; }
+  table.grid th, table.grid td {
+    border: 1px solid var(--border); padding: 3px 8px; max-width: 260px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
+  }
+  table.grid th { background: var(--panel2); position: sticky; top: 0; }
+  table.grid td.null { color: var(--muted); font-style: italic; }
+  table.grid th.hl, table.grid td.hl { background: #2b3a26; }
+  table.grid th.hl { background: #35502c; }
+
+  .toasts { position: fixed; top: 12px; right: 12px; z-index: 300; display: flex; flex-direction: column; gap: 6px; width: 340px; }
+  .toast {
+    padding: 8px 12px; border-radius: 6px; background: var(--panel2); border: 1px solid var(--border);
+    border-left: 3px solid var(--err); box-shadow: 0 4px 14px rgba(0,0,0,0.5); font-size: 12px;
+    word-break: break-word;
+  }
+  .toast.info { border-left-color: var(--ok); }
+  .toast.warn { border-left-color: var(--warn); }
+  .muted { color: var(--muted); }
+  .mono { font-family: Consolas, monospace; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  // Pin the React preset to the classic JSX runtime: the automatic runtime would
+  // emit `import ... from "react/jsx-runtime"`, which cannot run as an inline script.
+  Babel.registerPreset("react-classic", {
+    presets: [[Babel.availablePresets["react"], { runtime: "classic" }]],
+  });
+</script>
+<script type="text/babel" data-presets="react-classic">
+"use strict";
+
+const RF = window.ReactFlow;
+const ReactFlowCanvas = RF.ReactFlow || RF.default;
+const { Background, Controls, Handle, Position } = RF;
+const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+const FIELD_TYPES = ["int16","int32","int64","float32","float64","text","date","datetime","guid","blob","unknown"];
+const GEOM_TYPES = ["Point","MultiPoint","LineString","MultiLineString","Polygon","MultiPolygon","GeometryCollection","None"];
+const NUMERIC_TYPES = ["int16","int32","int64","float32","float64"];
+const SEV_RANK = { error: 3, warning: 2, info: 1 };
+const SEV_COLOR = { error: "#e5534b", warning: "#d9a13c" };
+const SRC_X = 0, TGT_X = 880, ROW_H = 62;
+
+/* ---------------- helpers ---------------- */
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* non-JSON */ }
+  if (!res.ok) {
+    const detail = data && data.detail !== undefined ? String(data.detail) : (res.status + " " + res.statusText);
+    throw new Error(detail);
+  }
+  return data;
+}
+
+function parseEndpoint(ep) {
+  if (ep.startsWith("src:")) return { kind: "src", field: ep.slice(4) };
+  if (ep.startsWith("tgt:")) return { kind: "tgt", field: ep.slice(4) };
+  const parts = ep.split(":"); // node:<id>:<port>
+  return { kind: "node", id: parts[1], port: parts.slice(2).join(":") || "in" };
+}
+
+function inputCounts(reg) {
+  if (!reg) return { min: 1, max: 1 };
+  if (reg.n_inputs_min !== undefined || reg.n_inputs_max !== undefined) {
+    const mn = reg.n_inputs_min !== undefined ? reg.n_inputs_min : 1;
+    const mx = reg.n_inputs_max !== undefined ? reg.n_inputs_max : mn;
+    return { min: mn, max: mx };
+  }
+  const n = reg.n_inputs;
+  if (typeof n === "number") return { min: n, max: n };
+  if (typeof n === "string" && n.indexOf("..") >= 0) {
+    const p = n.split("..");
+    return { min: parseInt(p[0], 10) || 0, max: parseInt(p[1], 10) || 1 };
+  }
+  const v = parseInt(n, 10);
+  return isNaN(v) ? { min: 1, max: 1 } : { min: v, max: v };
+}
+
+function inputPorts(reg) {
+  const c = inputCounts(reg);
+  if (c.max <= 0) return [];
+  if (c.max === 1) return ["in"];
+  const out = [];
+  for (let i = 0; i < c.max; i++) out.push("in" + i);
+  return out;
+}
+
+function nextId(items, prefix) {
+  let mx = 0;
+  const re = new RegExp("^" + prefix + "(\\d+)$");
+  (items || []).forEach((it) => {
+    const m = re.exec(String(it.id || ""));
+    if (m) mx = Math.max(mx, parseInt(m[1], 10));
+  });
+  return prefix + (mx + 1);
+}
+
+function fmtInt(n) {
+  if (n === null || n === undefined) return "";
+  return Number(n).toLocaleString("en-US");
+}
+
+function cellText(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+function paramSummary(node) {
+  const parts = [];
+  Object.keys(node.params || {}).forEach((k) => {
+    if (k.startsWith("_")) return;
+    let v = node.params[k];
+    if (v === undefined || v === null || v === "") return;
+    v = String(v);
+    if (v.length > 18) v = v.slice(0, 18) + "…";
+    parts.push(k + "=" + v);
+  });
+  return parts.join("  ");
+}
+
+function projectReady(project) {
+  const s = project.source, t = project.target;
+  if (!s.gdb_path || !s.layer || !t.gdb_path || !t.layer) return false;
+  if (t.mode === "new" && !t.schema) return false;
+  return true;
+}
+
+function getTargetFields(project, targetSchema) {
+  if (project.target.mode === "new") {
+    return project.target.schema ? project.target.schema.fields : [];
+  }
+  if (!targetSchema) return [];
+  const l = targetSchema.layers.find((x) => x.name === project.target.layer);
+  return l ? l.fields : [];
+}
+
+function initialProject() {
+  return {
+    version: 1,
+    source: { gdb_path: "", layer: "" },
+    target: { mode: "existing", gdb_path: "", layer: "", schema: null, domains: [] },
+    nodes: [],
+    edges: [],
+    domain_maps: [],
+  };
+}
+
+/* ---------------- ReactFlow node components ---------------- */
+
+const SourceFieldNode = React.memo(function SourceFieldNode({ data, selected }) {
+  const f = data.field, p = data.profile;
+  let nulls = null;
+  if (p && typeof p.count === "number" && p.count > 0) {
+    nulls = Math.round((1000 * p.null_count) / p.count) / 10;
+  }
+  return (
+    <div className={"fnode src" + (selected ? " sel" : "")}>
+      <div className="fname" title={f.alias || f.name}>{f.name}</div>
+      <div className="fmeta">
+        <span className="badge type">{f.type}{f.type === "text" && f.length ? "(" + f.length + ")" : ""}</span>
+        {f.domain ? <span className="badge dom" title={"domain: " + f.domain}>dom</span> : null}
+        {nulls !== null ? <span className="badge nulls" title={fmtInt(p.null_count) + " nulls"}>{nulls}% null</span> : null}
+      </div>
+      <Handle type="source" position={Position.Right} id="out" />
+    </div>
+  );
+});
+
+const TargetFieldNode = React.memo(function TargetFieldNode({ data, selected }) {
+  const f = data.field;
+  return (
+    <div className={"fnode tgt" + (selected ? " sel" : "")}>
+      <div className="fname" title={f.alias || f.name}>{f.name}</div>
+      <div className="fmeta">
+        <span className="badge type">{f.type}{f.type === "text" && f.length ? "(" + f.length + ")" : ""}</span>
+        {f.domain ? <span className="badge dom" title={"domain: " + f.domain}>dom</span> : null}
+        {f.nullable === false ? <span className="badge req">req</span> : null}
+      </div>
+      <Handle type="target" position={Position.Left} id="in" />
+    </div>
+  );
+});
+
+const TransformNode = React.memo(function TransformNode({ data, selected }) {
+  const ports = data.ports;
+  const minH = Math.max(46, 22 + ports.length * 16);
+  return (
+    <div
+      className={"tnode" + (selected ? " sel" : "") + (data.sev ? " sev-" + data.sev : "")}
+      style={{ minHeight: minH }}
+    >
+      <div className="tlabel">{data.label}</div>
+      <div className="tsub">{paramSummary(data.node) || " "}</div>
+      {ports.map((pt, i) => (
+        <Handle key={pt} id={pt} type="target" position={Position.Left} style={{ top: 20 + i * 16 }} />
+      ))}
+      {ports.length > 1
+        ? ports.map((pt, i) => (
+            <span key={"l" + pt} className="portlbl" style={{ top: 13 + i * 16 }}>{pt}</span>
+          ))
+        : null}
+      <Handle id="out" type="source" position={Position.Right} />
+    </div>
+  );
+});
+
+const nodeTypes = { srcField: SourceFieldNode, tgtField: TargetFieldNode, xform: TransformNode };
+
+/* ---------------- Param form ---------------- */
+
+function ParamInput({ name, spec, value, onChange }) {
+  const t = String((spec && spec.type) || "str").toLowerCase();
+  const isFieldType = t.indexOf("field") >= 0 || name === "to" || name === "type" || name === "out_type";
+  if (name === "code") {
+    return (
+      <textarea
+        className="code"
+        value={value === undefined || value === null ? "" : String(value)}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="Python expression, e.g. value.strip().title() if value else None"
+        spellCheck={false}
+      />
+    );
+  }
+  if (isFieldType) {
+    return (
+      <select value={value === undefined || value === null ? "" : String(value)} onChange={(e) => onChange(e.target.value)}>
+        <option value="">— select —</option>
+        {FIELD_TYPES.map((ft) => <option key={ft} value={ft}>{ft}</option>)}
+      </select>
+    );
+  }
+  if (t.indexOf("bool") >= 0) {
+    return <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} style={{ width: "auto" }} />;
+  }
+  if (t.indexOf("int") >= 0) {
+    return (
+      <input
+        type="number" step="1"
+        value={value === undefined || value === null ? "" : value}
+        onChange={(e) => onChange(e.target.value === "" ? null : parseInt(e.target.value, 10))}
+      />
+    );
+  }
+  if (t === "float" || t === "number" || t === "double") {
+    return (
+      <input
+        type="number" step="any"
+        value={value === undefined || value === null ? "" : value}
+        onChange={(e) => onChange(e.target.value === "" ? null : parseFloat(e.target.value))}
+      />
+    );
+  }
+  return (
+    <input
+      type="text"
+      value={value === undefined || value === null ? "" : String(value)}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  );
+}
+
+function ParamForm({ node, reg, updateProject }) {
+  const schema = (reg && reg.params_schema) || {};
+  const names = Object.keys(schema).filter((k) => !k.startsWith("_"));
+  const setParam = (name, val) => {
+    updateProject((p) => {
+      const n = p.nodes.find((x) => x.id === node.id);
+      if (!n) return;
+      let v = val;
+      // Coerce constant value to a number when its declared type is numeric.
+      if (n.op === "constant" && name === "value") {
+        const ty = n.params.type;
+        if (NUMERIC_TYPES.indexOf(ty) >= 0 && typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) {
+          v = Number(v.trim());
+        }
+      }
+      n.params[name] = v;
+    });
+  };
+  if (!names.length) return <div className="muted">This transform has no parameters.</div>;
+  return (
+    <div>
+      {names.map((name) => {
+        if (node.op === "domain_map" && name === "map_id") return null; // handled by the map editor
+        const spec = schema[name] || {};
+        return (
+          <div className="formrow" key={name}>
+            <label>
+              {name}
+              {spec.required ? <span className="sev-warn-txt"> *</span> : null}
+              <span className="muted"> ({String(spec.type || "str")})</span>
+            </label>
+            <ParamInput name={name} spec={spec} value={node.params[name]} onChange={(v) => setParam(name, v)} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---------------- Domain map editor ---------------- */
+
+function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, updateProject }) {
+  const [newVal, setNewVal] = useState("");
+  const dm = project.domain_maps.find((d) => d.id === node.params.map_id);
+
+  // Incoming edge -> source field feeding this node.
+  let srcField = null;
+  const inEdge = project.edges.find((e) => {
+    const t = parseEndpoint(e.to);
+    return t.kind === "node" && t.id === node.id;
+  });
+  if (inEdge) {
+    const f = parseEndpoint(inEdge.from);
+    if (f.kind === "src") srcField = f.field;
+  }
+
+  // Outgoing edge -> target field -> its domain codes.
+  let tgtFieldName = null;
+  const outEdge = project.edges.find((e) => {
+    const f = parseEndpoint(e.from);
+    return f.kind === "node" && f.id === node.id;
+  });
+  if (outEdge) {
+    const t = parseEndpoint(outEdge.to);
+    if (t.kind === "tgt") tgtFieldName = t.field;
+  }
+  const tgtFields = getTargetFields(project, targetSchema);
+  const tgtField = tgtFieldName ? tgtFields.find((f) => f.name === tgtFieldName) : null;
+  let tgtDomain = null;
+  if (tgtField && tgtField.domain) {
+    const pool = project.target.mode === "new" ? project.target.domains : ((targetSchema && targetSchema.domains) || []);
+    tgtDomain = pool.find((d) => d.name === tgtField.domain) || null;
+    if (!tgtDomain && sourceSchema) {
+      tgtDomain = (sourceSchema.domains || []).find((d) => d.name === tgtField.domain) || null;
+    }
+  }
+  const codeOptions = tgtDomain && tgtDomain.kind === "coded" && tgtDomain.coded_values
+    ? Object.keys(tgtDomain.coded_values) : null;
+
+  // Distinct source values: profile top_values first, else source field's own domain codes.
+  const profile = srcField ? profiles[project.source.layer + ":" + srcField] : null;
+  let sourceValues = []; // [{value, count|null}]
+  if (profile && Array.isArray(profile.top_values) && profile.top_values.length) {
+    sourceValues = profile.top_values.map((tv) => ({ value: String(tv.value), count: tv.count }));
+  } else if (srcField && sourceSchema) {
+    const sl = sourceSchema.layers.find((l) => l.name === project.source.layer);
+    const sf = sl ? sl.fields.find((f) => f.name === srcField) : null;
+    if (sf && sf.domain) {
+      const sd = (sourceSchema.domains || []).find((d) => d.name === sf.domain);
+      if (sd && sd.coded_values) {
+        sourceValues = Object.keys(sd.coded_values).map((k) => ({ value: k, count: null }));
+      }
+    }
+  }
+  // Include already-mapped values that aren't in the list (e.g. loaded project).
+  if (dm) {
+    Object.keys(dm.value_map).forEach((k) => {
+      if (!sourceValues.some((sv) => sv.value === k)) sourceValues.push({ value: k, count: null });
+    });
+  }
+
+  const mutateDm = (fn) => {
+    updateProject((p) => {
+      const n = p.nodes.find((x) => x.id === node.id);
+      if (!n) return;
+      let d = p.domain_maps.find((x) => x.id === n.params.map_id);
+      if (!d) {
+        d = { id: nextId(p.domain_maps, "dm"), value_map: {}, unmapped: "null" };
+        p.domain_maps.push(d);
+        n.params.map_id = d.id;
+      }
+      fn(d);
+    });
+  };
+
+  if (!dm) {
+    return (
+      <div>
+        <div className="muted" style={{ marginBottom: 8 }}>No value map attached to this node yet.</div>
+        <button className="primary" onClick={() => mutateDm(() => {})}>Create value map</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="h2">Domain map editor</div>
+      <div className="kv" style={{ marginBottom: 8 }}>
+        <span className="k">map id</span><span className="mono">{dm.id}</span>
+        <span className="k">source field</span><span>{srcField || <span className="muted">not connected</span>}</span>
+        <span className="k">target field</span><span>{tgtFieldName || <span className="muted">not connected</span>}</span>
+        <span className="k">target domain</span><span>{tgtDomain ? tgtDomain.name : <span className="muted">none</span>}</span>
+      </div>
+      <div className="formrow">
+        <label>unmapped policy</label>
+        <select value={dm.unmapped} onChange={(e) => mutateDm((d) => { d.unmapped = e.target.value; })}>
+          <option value="null">null</option>
+          <option value="error">error</option>
+          <option value="passthrough">passthrough</option>
+        </select>
+      </div>
+      <div className="h2">Value mapping</div>
+      {!sourceValues.length ? (
+        <div className="muted" style={{ marginBottom: 6 }}>
+          No distinct values available yet (profile pending, too many distinct values, or input not connected).
+          Add values manually below.
+        </div>
+      ) : null}
+      {sourceValues.map((sv) => (
+        <div className="dmrow" key={sv.value}>
+          <span className="sv mono" title={sv.value}>{sv.value === "" ? <span className="muted">(empty)</span> : sv.value}</span>
+          {sv.count !== null ? <span className="cnt">×{fmtInt(sv.count)}</span> : null}
+          {codeOptions ? (
+            <select
+              value={dm.value_map[sv.value] !== undefined ? dm.value_map[sv.value] : ""}
+              onChange={(e) => mutateDm((d) => {
+                if (e.target.value === "") delete d.value_map[sv.value];
+                else d.value_map[sv.value] = e.target.value;
+              })}
+            >
+              <option value="">— unmapped —</option>
+              {codeOptions.map((c) => (
+                <option key={c} value={c}>{c} · {tgtDomain.coded_values[c]}</option>
+              ))}
+            </select>
+          ) : (
+            <input
+              type="text" placeholder="target value"
+              value={dm.value_map[sv.value] !== undefined ? dm.value_map[sv.value] : ""}
+              onChange={(e) => mutateDm((d) => {
+                if (e.target.value === "") delete d.value_map[sv.value];
+                else d.value_map[sv.value] = e.target.value;
+              })}
+            />
+          )}
+        </div>
+      ))}
+      <div className="dmrow" style={{ marginTop: 8 }}>
+        <input
+          type="text" placeholder="add source value…" style={{ flex: 1 }}
+          value={newVal} onChange={(e) => setNewVal(e.target.value)}
+        />
+        <button onClick={() => {
+          const v = newVal;
+          if (v === "") return;
+          mutateDm((d) => { if (d.value_map[v] === undefined) d.value_map[v] = ""; });
+          setNewVal("");
+        }}>Add</button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Inspector drawer ---------------- */
+
+function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema, profiles, issues, updateProject, onClose, onDelete }) {
+  const selNode = project.nodes.find((n) => n.id === selectedId);
+  const selEdge = project.edges.find((e) => e.id === selectedId);
+  const isSrcField = selectedId && selectedId.startsWith("src:");
+  const isTgtField = selectedId && selectedId.startsWith("tgt:");
+
+  const related = issues.filter((i) => i.edge_id === selectedId || i.node_id === selectedId);
+
+  let body = null, title = "Inspector";
+
+  if (selNode) {
+    const reg = transforms.find((t) => t.name === selNode.op);
+    title = (reg && reg.label) || selNode.op;
+    body = (
+      <div>
+        <div className="kv" style={{ marginBottom: 8 }}>
+          <span className="k">node id</span><span className="mono">{selNode.id}</span>
+          <span className="k">op</span><span className="mono">{selNode.op}</span>
+          <span className="k">kind</span><span>{selNode.kind}</span>
+          <span className="k">output</span><span>{reg ? String(reg.output_type) : "?"}</span>
+        </div>
+        <div className="hr" />
+        <ParamForm node={selNode} reg={reg} updateProject={updateProject} />
+        {selNode.op === "domain_map" ? (
+          <div>
+            <div className="hr" />
+            <DomainMapEditor
+              project={project} node={selNode}
+              sourceSchema={sourceSchema} targetSchema={targetSchema}
+              profiles={profiles} updateProject={updateProject}
+            />
+          </div>
+        ) : null}
+        <div className="hr" />
+        <button className="danger" onClick={() => onDelete(selNode.id)}>Delete node</button>
+      </div>
+    );
+  } else if (selEdge) {
+    title = "Edge " + selEdge.id;
+    body = (
+      <div>
+        <div className="kv" style={{ marginBottom: 8 }}>
+          <span className="k">from</span><span className="mono">{selEdge.from}</span>
+          <span className="k">to</span><span className="mono">{selEdge.to}</span>
+        </div>
+        <button className="danger" onClick={() => onDelete(selEdge.id)}>Delete edge</button>
+      </div>
+    );
+  } else if (isSrcField || isTgtField) {
+    const fname = selectedId.slice(4);
+    let field = null;
+    if (isSrcField && sourceSchema) {
+      const l = sourceSchema.layers.find((x) => x.name === project.source.layer);
+      field = l ? l.fields.find((f) => f.name === fname) : null;
+    } else if (isTgtField) {
+      field = getTargetFields(project, targetSchema).find((f) => f.name === fname);
+    }
+    const profile = isSrcField ? profiles[project.source.layer + ":" + fname] : null;
+    title = (isSrcField ? "Source: " : "Target: ") + fname;
+    body = (
+      <div>
+        {field ? (
+          <div className="kv">
+            <span className="k">type</span><span>{field.type}{field.type === "text" && field.length ? "(" + field.length + ")" : ""}</span>
+            <span className="k">alias</span><span>{field.alias || <span className="muted">—</span>}</span>
+            <span className="k">nullable</span><span>{String(field.nullable)}</span>
+            <span className="k">default</span><span>{field.default === null || field.default === undefined ? <span className="muted">—</span> : String(field.default)}</span>
+            <span className="k">domain</span><span>{field.domain || <span className="muted">—</span>}</span>
+          </div>
+        ) : <div className="muted">Field not found in schema.</div>}
+        {profile && typeof profile.count === "number" ? (
+          <div>
+            <div className="hr" />
+            <div className="h2">Profile</div>
+            <div className="kv">
+              <span className="k">count</span><span>{fmtInt(profile.count)}</span>
+              <span className="k">nulls</span><span>{fmtInt(profile.null_count)}</span>
+              {profile.min !== null && profile.min !== undefined ? (<React.Fragment><span className="k">min</span><span>{String(profile.min)}</span></React.Fragment>) : null}
+              {profile.max !== null && profile.max !== undefined ? (<React.Fragment><span className="k">max</span><span>{String(profile.max)}</span></React.Fragment>) : null}
+              {profile.max_length !== null && profile.max_length !== undefined ? (<React.Fragment><span className="k">max length</span><span>{fmtInt(profile.max_length)}</span></React.Fragment>) : null}
+              {profile.has_decimals !== null && profile.has_decimals !== undefined ? (<React.Fragment><span className="k">has decimals</span><span>{String(profile.has_decimals)}</span></React.Fragment>) : null}
+              <span className="k">distinct</span><span>{fmtInt(profile.distinct_count)}</span>
+            </div>
+            {Array.isArray(profile.top_values) && profile.top_values.length ? (
+              <div>
+                <div className="h2">Top values</div>
+                {profile.top_values.map((tv, i) => (
+                  <div className="dmrow" key={i}>
+                    <span className="sv mono" title={String(tv.value)}>{String(tv.value)}</span>
+                    <span className="cnt">×{fmtInt(tv.count)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : (isSrcField ? <div className="muted" style={{ marginTop: 8 }}>Profile pending…</div> : null)}
+      </div>
+    );
+  }
+
+  return (
+    <div className="sidepanel">
+      <div className="sphead">
+        <span>{title}</span>
+        <button className="xbtn" onClick={onClose} title="Close">✕</button>
+      </div>
+      <div className="spbody">
+        {body}
+        {related.length ? (
+          <div>
+            <div className="hr" />
+            <div className="h2">Issues here</div>
+            {related.map((iss, i) => (
+              <div key={i} className={"issue " + iss.severity} style={{ cursor: "default" }}>
+                <span className="ic">{iss.severity === "error" ? "✗" : iss.severity === "warning" ? "⚠" : "ℹ"}</span>
+                <span className="msg">{iss.message}</span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- New-layer editor (right panel) ---------------- */
+
+function NewLayerEditor({ project, sourceSchema, targetSchema, updateProject }) {
+  const schema = project.target.schema;
+  const srcDomains = (sourceSchema && sourceSchema.domains) || [];
+  const tgtDomains = ((targetSchema && targetSchema.domains) || [])
+    .filter((d) => !srcDomains.some((s) => s.name === d.name));
+  const allDomains = srcDomains.concat(tgtDomains);
+
+  const mutate = (fn) => {
+    updateProject((p) => {
+      if (!p.target.schema) return;
+      fn(p);
+      // Keep target.domains in sync with the fields that reference a domain.
+      const used = {};
+      p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
+      p.target.domains = allDomains.filter((d) => used[d.name]);
+      p.target.schema.name = p.target.layer;
+    });
+  };
+
+  if (!schema) return null;
+  return (
+    <div className="sidepanel">
+      <div className="sphead"><span>New target layer</span></div>
+      <div className="spbody">
+        <div className="formrow">
+          <label>geometry type</label>
+          <select
+            value={schema.geometry_type}
+            onChange={(e) => mutate((p) => { p.target.schema.geometry_type = e.target.value; })}
+          >
+            {GEOM_TYPES.map((g) => <option key={g} value={g}>{g}</option>)}
+          </select>
+        </div>
+        <div className="formrow">
+          <label>CRS (EPSG:xxxx or WKT)</label>
+          <input
+            type="text" value={schema.crs}
+            onChange={(e) => mutate((p) => { p.target.schema.crs = e.target.value; })}
+          />
+        </div>
+        <div className="h2">Fields</div>
+        {schema.fields.map((f, idx) => (
+          <div key={idx} style={{ borderTop: "1px solid var(--border)", paddingTop: 6, marginTop: 6 }}>
+            <div className="frow">
+              <input
+                type="text" value={f.name} placeholder="FIELD_NAME"
+                onChange={(e) => {
+                  const nn = e.target.value;
+                  mutate((p) => {
+                    const old = p.target.schema.fields[idx].name;
+                    p.target.schema.fields[idx].name = nn;
+                    p.edges.forEach((ed) => { if (ed.to === "tgt:" + old) ed.to = "tgt:" + nn; });
+                  });
+                }}
+              />
+              <button className="xbtn" title="Remove field" onClick={() => {
+                mutate((p) => {
+                  const old = p.target.schema.fields[idx].name;
+                  p.target.schema.fields.splice(idx, 1);
+                  p.edges = p.edges.filter((ed) => ed.to !== "tgt:" + old);
+                });
+              }}>✕</button>
+            </div>
+            <div className="frow">
+              <select
+                className="w80" value={f.type}
+                onChange={(e) => mutate((p) => {
+                  p.target.schema.fields[idx].type = e.target.value;
+                  if (e.target.value !== "text") p.target.schema.fields[idx].length = null;
+                  else if (!p.target.schema.fields[idx].length) p.target.schema.fields[idx].length = 255;
+                })}
+              >
+                {FIELD_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+              <input
+                className="w60" type="number" min="1" placeholder="len"
+                disabled={f.type !== "text"}
+                value={f.type === "text" && f.length ? f.length : ""}
+                onChange={(e) => mutate((p) => {
+                  p.target.schema.fields[idx].length = e.target.value === "" ? null : parseInt(e.target.value, 10);
+                })}
+              />
+              <label style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 11, color: "var(--muted)" }}>
+                <input
+                  type="checkbox" checked={f.nullable !== false}
+                  onChange={(e) => mutate((p) => { p.target.schema.fields[idx].nullable = e.target.checked; })}
+                  style={{ width: "auto" }}
+                /> null
+              </label>
+              <select
+                style={{ flex: 1, minWidth: 0 }}
+                value={f.domain || ""}
+                onChange={(e) => mutate((p) => { p.target.schema.fields[idx].domain = e.target.value || null; })}
+                title="domain"
+              >
+                <option value="">no domain</option>
+                {allDomains.map((d) => <option key={d.name} value={d.name}>{d.name}</option>)}
+              </select>
+            </div>
+          </div>
+        ))}
+        <div style={{ marginTop: 10 }}>
+          <button className="primary" onClick={() => mutate((p) => {
+            p.target.schema.fields.push({
+              name: "FIELD_" + (p.target.schema.fields.length + 1),
+              type: "text", length: 255, alias: null, nullable: true, default: null, domain: null,
+            });
+          })}>+ Add field</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Validation panel ---------------- */
+
+function ValidationPanel({ issues, open, setOpen, onPick, validating }) {
+  const groups = { error: [], warning: [], info: [] };
+  issues.forEach((i) => { (groups[i.severity] || groups.info).push(i); });
+  const order = ["error", "warning", "info"];
+  const icons = { error: "✗", warning: "⚠", info: "ℹ" };
+  return (
+    <div className="valpanel">
+      <div className="valhead" onClick={() => setOpen(!open)}>
+        <span style={{ fontWeight: 600 }}>{open ? "▾" : "▸"} Validation</span>
+        <span className="sum">
+          <span className="sev-err-txt">✗ {groups.error.length}</span>
+          <span className="sev-warn-txt">⚠ {groups.warning.length}</span>
+          <span className="sev-info-txt">ℹ {groups.info.length}</span>
+        </span>
+        {validating ? <span className="muted">validating…</span> : null}
+      </div>
+      {open ? (
+        <div className="valbody">
+          {!issues.length ? <div className="muted">No issues.</div> : null}
+          {order.map((sev) =>
+            groups[sev].map((iss, i) => (
+              <div
+                key={sev + i} className={"issue " + sev}
+                onClick={() => onPick(iss)}
+                title={iss.code}
+              >
+                <span className="ic">{icons[sev]}</span>
+                <span className="msg">
+                  {iss.field ? <span className="fld">{iss.field}</span> : null}
+                  {iss.message}
+                  {iss.affected_count !== null && iss.affected_count !== undefined
+                    ? <span className="muted"> ({fmtInt(iss.affected_count)} affected)</span> : null}
+                  {Array.isArray(iss.samples) && iss.samples.length ? (
+                    <span className="samples">e.g. {iss.samples.slice(0, 5).map(cellText).join("  ·  ")}</span>
+                  ) : null}
+                </span>
+                <span className="muted mono" style={{ fontSize: 10 }}>{iss.code}</span>
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* ---------------- Preview modal ---------------- */
+
+function PreviewModal({ preview, project, selectedId, onClose }) {
+  if (!preview || !preview.open) return null;
+  const d = preview.data;
+  const selNode = project.nodes.find((n) => n.id === selectedId);
+  const inter = d && selNode && d.intermediates ? d.intermediates[selNode.id] : null;
+  const interLabel = selNode ? (selNode.op + " · " + selNode.id) : null;
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal preview" onClick={(e) => e.stopPropagation()}>
+        <div className="mhead">
+          <span>Preview (first {d && d.rows ? d.rows.length : 0} rows)</span>
+          <button className="xbtn" onClick={onClose}>✕</button>
+        </div>
+        <div className="mbody">
+          {preview.loading ? <div className="muted">Loading preview…</div> : null}
+          {d && d.errors && Object.keys(d.errors).length ? (
+            <div style={{ marginBottom: 10 }}>
+              {Object.keys(d.errors).map((k) => (
+                <div key={k} className="issue error" style={{ cursor: "default" }}>
+                  <span className="ic">✗</span>
+                  <span className="msg"><span className="fld">{k}</span>{String(d.errors[k])}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {d ? (
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th className="muted">#</th>
+                  {d.columns.map((c) => <th key={c}>{c}</th>)}
+                  {inter ? <th className="hl">{interLabel}</th> : null}
+                </tr>
+              </thead>
+              <tbody>
+                {d.rows.map((row, ri) => (
+                  <tr key={ri}>
+                    <td className="muted">{ri + 1}</td>
+                    {row.map((v, ci) => {
+                      const txt = cellText(v);
+                      return (
+                        <td key={ci} className={txt === null ? "null" : ""} title={txt || ""}>
+                          {txt === null ? "null" : txt}
+                        </td>
+                      );
+                    })}
+                    {inter ? (() => {
+                      const iv = cellText(inter[ri]);
+                      return <td className={"hl" + (iv === null ? " null" : "")}>{iv === null ? "null" : iv}</td>;
+                    })() : null}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Export dialog ---------------- */
+
+function ExportDialog({ exportState, errorCount, force, setForce, onRun, onClose, project }) {
+  if (!exportState || !exportState.open) return null;
+  const r = exportState.result;
+  return (
+    <div className="overlay" onClick={exportState.running ? undefined : onClose}>
+      <div className="modal small" onClick={(e) => e.stopPropagation()}>
+        <div className="mhead">
+          <span>Export</span>
+          <button className="xbtn" onClick={onClose} disabled={!!exportState.running}>✕</button>
+        </div>
+        <div className="mbody">
+          {!r ? (
+            <div>
+              <p style={{ marginTop: 0 }}>
+                Write <b>{project.source.layer}</b> from <span className="mono">{project.source.gdb_path}</span><br />
+                into <b>{project.target.layer}</b> in <span className="mono">{project.target.gdb_path}</span>
+                {project.target.mode === "new" ? " (new layer)" : " (existing layer)"}?
+              </p>
+              {errorCount > 0 ? (
+                <p className="sev-err-txt">{errorCount} validation error{errorCount > 1 ? "s" : ""} present — export will be refused unless forced.</p>
+              ) : <p className="muted">No blocking errors.</p>}
+              <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} style={{ width: "auto" }} />
+                force (ignore validation errors)
+              </label>
+              {exportState.running ? <p className="muted">Exporting… this may take a while.</p> : null}
+            </div>
+          ) : r.ok ? (
+            <div>
+              <p style={{ color: "var(--ok)", marginTop: 0 }}>
+                ✓ Export complete — {fmtInt(r.written)} features written.
+              </p>
+              {(r.warnings || []).map((w, i) => (
+                <div key={i} className="issue warning" style={{ cursor: "default" }}>
+                  <span className="ic">⚠</span><span className="msg">{w}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div>
+              <p className="sev-err-txt" style={{ marginTop: 0 }}>Export refused / failed.</p>
+              {r.detail ? <p>{r.detail}</p> : null}
+              {(r.issues || []).map((iss, i) => (
+                <div key={i} className={"issue " + iss.severity} style={{ cursor: "default" }}>
+                  <span className="ic">{iss.severity === "error" ? "✗" : "⚠"}</span>
+                  <span className="msg">{iss.field ? <span className="fld">{iss.field}</span> : null}{iss.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="mfoot">
+          {!r ? (
+            <React.Fragment>
+              <button onClick={onClose} disabled={!!exportState.running}>Cancel</button>
+              <button
+                className="primary" onClick={onRun}
+                disabled={!!exportState.running || (errorCount > 0 && !force)}
+              >
+                {exportState.running ? "Running…" : "Run export"}
+              </button>
+            </React.Fragment>
+          ) : (
+            <button className="primary" onClick={onClose}>Close</button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- App ---------------- */
+
+function App() {
+  const [project, setProject] = useState(initialProject);
+  const [sourceSchema, setSourceSchema] = useState(null);
+  const [targetSchema, setTargetSchema] = useState(null);
+  const [transforms, setTransforms] = useState([]);
+  const [profiles, setProfiles] = useState({});
+  const [issues, setIssues] = useState([]);
+  const [validating, setValidating] = useState(false);
+  const [selectedId, setSelectedId] = useState(null);
+  const [dragPos, setDragPos] = useState({});
+  const [toasts, setToasts] = useState([]);
+  const [projName, setProjName] = useState("mapping");
+  const [projList, setProjList] = useState(null); // null = menu closed; array = open
+  const [preview, setPreview] = useState(null);
+  const [exportState, setExportState] = useState(null);
+  const [force, setForce] = useState(false);
+  const [valOpen, setValOpen] = useState(true);
+  const [srcPathInput, setSrcPathInput] = useState("");
+  const [tgtPathInput, setTgtPathInput] = useState("");
+
+  const toastSeq = useRef(0);
+  const profilesRef = useRef({});
+  profilesRef.current = profiles;
+  const attemptsRef = useRef({});
+  const valSeq = useRef(0);
+  const lastValErr = useRef("");
+
+  const showToast = useCallback((msg, kind) => {
+    const id = ++toastSeq.current;
+    setToasts((t) => [...t, { id, msg: String(msg), kind: kind || "error" }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
+  }, []);
+
+  const updateProject = useCallback((mutator) => {
+    setProject((prev) => {
+      const copy = JSON.parse(JSON.stringify(prev));
+      const out = mutator(copy);
+      return out || copy;
+    });
+  }, []);
+
+  /* ---- load transform registry ---- */
+  const loadTransforms = useCallback(async () => {
+    try {
+      const r = await api("/api/transforms");
+      setTransforms(Array.isArray(r) ? r : (r && r.transforms) || []);
+    } catch (e) {
+      showToast("Failed to load transforms: " + e.message);
+    }
+  }, [showToast]);
+  useEffect(() => { loadTransforms(); }, [loadTransforms]);
+
+  /* ---- source / target opening ---- */
+  async function selectSourceLayer(name, gdbPath) {
+    const path = gdbPath || srcPathInput || project.source.gdb_path;
+    updateProject((p) => { p.source.layer = name; });
+    setProfiles({});
+    attemptsRef.current = {};
+    if (!name) return;
+    try {
+      // Re-open with the layer name to kick off background profiling.
+      await api("/api/source/open", { gdb_path: path, layer: name });
+    } catch (e) { showToast(e.message); }
+  }
+
+  async function openSource() {
+    if (!srcPathInput) { showToast("Enter a source .gdb path first.", "warn"); return; }
+    try {
+      const sm = await api("/api/source/open", { gdb_path: srcPathInput });
+      setSourceSchema(sm);
+      (sm.warnings || []).forEach((w) => showToast(w, "warn"));
+      setProfiles({});
+      attemptsRef.current = {};
+      updateProject((p) => {
+        p.source.gdb_path = srcPathInput;
+        if (!sm.layers.some((l) => l.name === p.source.layer)) p.source.layer = "";
+      });
+      if (sm.layers.length === 1) selectSourceLayer(sm.layers[0].name, srcPathInput);
+    } catch (e) { showToast(e.message); }
+  }
+
+  async function openTarget() {
+    if (!tgtPathInput) { showToast("Enter a target .gdb path first.", "warn"); return; }
+    try {
+      const sm = await api("/api/target/open", { gdb_path: tgtPathInput });
+      setTargetSchema(sm);
+      (sm.warnings || []).forEach((w) => showToast(w, "warn"));
+      updateProject((p) => { p.target.gdb_path = tgtPathInput; });
+    } catch (e) { showToast(e.message); }
+  }
+
+  function selectTargetLayer(name) {
+    updateProject((p) => {
+      p.target.mode = "existing";
+      p.target.layer = name;
+      p.target.schema = null;
+      p.target.domains = [];
+    });
+  }
+
+  function startNewLayer() {
+    const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
+    const allDomains = (sourceSchema && sourceSchema.domains) || [];
+    updateProject((p) => {
+      p.target.mode = "new";
+      p.target.gdb_path = p.target.gdb_path || tgtPathInput;
+      const name = p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer");
+      p.target.layer = name;
+      p.target.schema = {
+        name,
+        geometry_type: srcLayer ? srcLayer.geometry_type : "None",
+        crs: srcLayer ? srcLayer.crs : "",
+        feature_count: 0,
+        fields: srcLayer ? JSON.parse(JSON.stringify(srcLayer.fields)) : [],
+      };
+      const used = {};
+      p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
+      p.target.domains = allDomains.filter((d) => used[d.name]);
+    });
+  }
+
+  /* ---- profile polling (every 2s per pending field) ---- */
+  useEffect(() => {
+    const layer = project.source.layer;
+    if (!sourceSchema || !layer) return;
+    const ls = sourceSchema.layers.find((l) => l.name === layer);
+    if (!ls) return;
+    let stopped = false;
+
+    async function tick() {
+      const pending = ls.fields.filter((f) => {
+        const k = layer + ":" + f.name;
+        const cur = profilesRef.current[k];
+        if (cur && typeof cur.count === "number") return false;
+        if ((attemptsRef.current[k] || 0) > 120) return false;
+        return true;
+      });
+      if (!pending.length) return true;
+      await Promise.all(pending.map(async (f) => {
+        const k = layer + ":" + f.name;
+        attemptsRef.current[k] = (attemptsRef.current[k] || 0) + 1;
+        try {
+          const p = await api("/api/source/profile?layer=" + encodeURIComponent(layer) + "&field=" + encodeURIComponent(f.name));
+          if (!stopped && p && typeof p.count === "number") {
+            setProfiles((prev) => {
+              const nx = Object.assign({}, prev);
+              nx[k] = p;
+              return nx;
+            });
+          }
+        } catch (e) { /* keep polling silently */ }
+      }));
+      return false;
+    }
+
+    tick();
+    const iv = setInterval(async () => {
+      const done = await tick();
+      if (done) clearInterval(iv);
+    }, 2000);
+    return () => { stopped = true; clearInterval(iv); };
+  }, [sourceSchema, project.source.layer]);
+
+  /* ---- debounced validation on every project change ---- */
+  useEffect(() => {
+    if (!projectReady(project)) { setIssues([]); return; }
+    const seq = ++valSeq.current;
+    const t = setTimeout(async () => {
+      setValidating(true);
+      try {
+        const r = await api("/api/validate", project);
+        if (valSeq.current === seq) setIssues((r && r.issues) || []);
+        lastValErr.current = "";
+      } catch (e) {
+        if (e.message !== lastValErr.current) {
+          lastValErr.current = e.message;
+          showToast("Validate failed: " + e.message);
+        }
+      } finally {
+        if (valSeq.current === seq) setValidating(false);
+      }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [project, showToast]);
+
+  /* ---- derived data ---- */
+  const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
+  const srcFields = srcLayer ? srcLayer.fields : [];
+  const tgtFields = getTargetFields(project, targetSchema);
+  const errorCount = issues.filter((i) => i.severity === "error").length;
+  const ready = projectReady(project);
+
+  const edgeSev = useMemo(() => {
+    const m = {};
+    issues.forEach((i) => {
+      if (i.edge_id && (SEV_RANK[i.severity] || 0) > (SEV_RANK[m[i.edge_id]] || 0)) m[i.edge_id] = i.severity;
+    });
+    return m;
+  }, [issues]);
+
+  const nodeSev = useMemo(() => {
+    const m = {};
+    issues.forEach((i) => {
+      if (i.node_id && (SEV_RANK[i.severity] || 0) > (SEV_RANK[m[i.node_id]] || 0)) m[i.node_id] = i.severity;
+    });
+    return m;
+  }, [issues]);
+
+  const rfNodes = useMemo(() => {
+    const nodes = [];
+    srcFields.forEach((f, i) => {
+      const id = "src:" + f.name;
+      nodes.push({
+        id, type: "srcField",
+        position: { x: SRC_X, y: 30 + i * ROW_H },
+        data: { field: f, profile: profiles[project.source.layer + ":" + f.name] },
+        draggable: false, deletable: false, selected: selectedId === id,
+      });
+    });
+    tgtFields.forEach((f, i) => {
+      const id = "tgt:" + f.name;
+      nodes.push({
+        id, type: "tgtField",
+        position: { x: TGT_X, y: 30 + i * ROW_H },
+        data: { field: f },
+        draggable: false, deletable: false, selected: selectedId === id,
+      });
+    });
+    project.nodes.forEach((n, i) => {
+      const reg = transforms.find((t) => t.name === n.op);
+      const pos = dragPos[n.id]
+        || (Array.isArray(n.params._pos) ? { x: n.params._pos[0], y: n.params._pos[1] } : null)
+        || { x: 380 + (i % 3) * 70, y: 50 + (i % 8) * 80 };
+      nodes.push({
+        id: n.id, type: "xform",
+        position: pos,
+        data: {
+          node: n,
+          label: (reg && reg.label) || n.op,
+          ports: inputPorts(reg),
+          sev: nodeSev[n.id] || null,
+        },
+        selected: selectedId === n.id,
+      });
+    });
+    return nodes;
+  }, [srcFields, tgtFields, project.nodes, project.source.layer, profiles, transforms, dragPos, selectedId, nodeSev]);
+
+  const rfEdges = useMemo(() => {
+    return project.edges.map((e) => {
+      const f = parseEndpoint(e.from);
+      const t = parseEndpoint(e.to);
+      const sev = edgeSev[e.id];
+      const sel = selectedId === e.id;
+      const color = sev ? (SEV_COLOR[sev] || "#58a6ff") : (sel ? "#7aa2ff" : "#5b6472");
+      return {
+        id: e.id,
+        source: f.kind === "node" ? f.id : "src:" + f.field,
+        sourceHandle: f.kind === "node" ? f.port : "out",
+        target: t.kind === "node" ? t.id : "tgt:" + t.field,
+        targetHandle: t.kind === "node" ? t.port : "in",
+        selected: sel,
+        style: { stroke: color, strokeWidth: sel ? 2.6 : 1.8 },
+        markerEnd: { type: "arrowclosed", color: color },
+      };
+    });
+  }, [project.edges, edgeSev, selectedId]);
+
+  /* ---- graph mutations ---- */
+  const removeGraphItem = useCallback((id) => {
+    updateProject((p) => {
+      const node = p.nodes.find((n) => n.id === id);
+      if (node) {
+        p.nodes = p.nodes.filter((n) => n.id !== id);
+        p.edges = p.edges.filter((e) => {
+          const f = parseEndpoint(e.from), t = parseEndpoint(e.to);
+          return !((f.kind === "node" && f.id === id) || (t.kind === "node" && t.id === id));
+        });
+        if (node.op === "domain_map" && node.params.map_id) {
+          const stillUsed = p.nodes.some((n) => n.params && n.params.map_id === node.params.map_id);
+          if (!stillUsed) p.domain_maps = p.domain_maps.filter((d) => d.id !== node.params.map_id);
+        }
+      } else {
+        p.edges = p.edges.filter((e) => e.id !== id);
+      }
+    });
+    setSelectedId((cur) => (cur === id ? null : cur));
+  }, [updateProject]);
+
+  const onNodesChange = useCallback((changes) => {
+    changes.forEach((ch) => {
+      if (ch.type === "position" && ch.position) {
+        setDragPos((prev) => {
+          const nx = Object.assign({}, prev);
+          nx[ch.id] = ch.position;
+          return nx;
+        });
+      } else if (ch.type === "remove") {
+        if (!ch.id.startsWith("src:") && !ch.id.startsWith("tgt:")) removeGraphItem(ch.id);
+      }
+    });
+  }, [removeGraphItem]);
+
+  const onEdgesChange = useCallback((changes) => {
+    changes.forEach((ch) => {
+      if (ch.type === "remove") removeGraphItem(ch.id);
+    });
+  }, [removeGraphItem]);
+
+  const onNodeDragStop = useCallback((evt, node) => {
+    if (node.id.startsWith("src:") || node.id.startsWith("tgt:")) return;
+    updateProject((p) => {
+      const n = p.nodes.find((x) => x.id === node.id);
+      if (n) n.params._pos = [Math.round(node.position.x), Math.round(node.position.y)];
+    });
+    setDragPos((prev) => {
+      const nx = Object.assign({}, prev);
+      delete nx[node.id];
+      return nx;
+    });
+  }, [updateProject]);
+
+  const onConnect = useCallback((conn) => {
+    if (!conn.source || !conn.target) return;
+    if (conn.source.startsWith("tgt:") || conn.target.startsWith("src:")) return;
+    if (conn.source === conn.target) return;
+    const from = conn.source.startsWith("src:")
+      ? conn.source
+      : "node:" + conn.source + ":" + (conn.sourceHandle || "out");
+    const to = conn.target.startsWith("tgt:")
+      ? conn.target
+      : "node:" + conn.target + ":" + (conn.targetHandle || "in");
+    updateProject((p) => {
+      p.edges = p.edges.filter((e) => e.to !== to); // one incoming edge per target endpoint / port
+      p.edges.push({ id: nextId(p.edges, "e"), from, to });
+    });
+  }, [updateProject]);
+
+  const addTransform = useCallback((reg) => {
+    updateProject((p) => {
+      const id = nextId(p.nodes, "n");
+      const params = {};
+      Object.keys(reg.params_schema || {}).forEach((k) => {
+        const spec = reg.params_schema[k];
+        if (spec && spec.default !== undefined && spec.default !== null) params[k] = spec.default;
+      });
+      if (reg.name === "domain_map") {
+        const dmId = nextId(p.domain_maps, "dm");
+        p.domain_maps.push({ id: dmId, value_map: {}, unmapped: "null" });
+        params.map_id = dmId;
+      }
+      params._pos = [360 + (p.nodes.length % 3) * 80, 40 + (p.nodes.length % 8) * 78];
+      p.nodes.push({
+        id,
+        kind: reg.kind || (reg.name === "python_expr" ? "script" : "transform"),
+        op: reg.name,
+        params,
+      });
+      setSelectedId(id);
+    });
+  }, [updateProject]);
+
+  /* ---- project save / load ---- */
+  async function saveProject() {
+    if (!projName) { showToast("Enter a project name.", "warn"); return; }
+    try {
+      const r = await api("/api/project/save", { name: projName, project });
+      showToast("Saved: " + r.path, "info");
+    } catch (e) { showToast(e.message); }
+  }
+
+  async function toggleLoadMenu() {
+    if (projList !== null) { setProjList(null); return; }
+    try {
+      const r = await api("/api/project/list");
+      setProjList((r && r.projects) || []);
+    } catch (e) { showToast(e.message); }
+  }
+
+  async function loadProject(entry) {
+    setProjList(null);
+    try {
+      const proj = await api("/api/project/load", { path: entry.path });
+      setProject(proj);
+      setProjName(entry.name || projName);
+      setSelectedId(null);
+      setDragPos({});
+      setSrcPathInput(proj.source.gdb_path || "");
+      setTgtPathInput(proj.target.gdb_path || "");
+      setProfiles({});
+      attemptsRef.current = {};
+      // Re-open source (kicks off profiling) and target schemas.
+      if (proj.source.gdb_path) {
+        try {
+          const body = { gdb_path: proj.source.gdb_path };
+          if (proj.source.layer) body.layer = proj.source.layer;
+          const sm = await api("/api/source/open", body);
+          setSourceSchema(sm);
+          (sm.warnings || []).forEach((w) => showToast(w, "warn"));
+        } catch (e) { showToast("Source re-open failed: " + e.message); }
+      }
+      if (proj.target.gdb_path && proj.target.mode === "existing") {
+        try {
+          const tm = await api("/api/target/open", { gdb_path: proj.target.gdb_path });
+          setTargetSchema(tm);
+        } catch (e) { showToast("Target re-open failed: " + e.message); }
+      }
+      showToast("Loaded project " + (entry.name || ""), "info");
+    } catch (e) { showToast(e.message); }
+  }
+
+  /* ---- preview / export ---- */
+  async function runPreview() {
+    setPreview({ open: true, loading: true, data: null });
+    try {
+      const d = await api("/api/preview", { project, n: 100 });
+      setPreview({ open: true, loading: false, data: d });
+    } catch (e) {
+      showToast("Preview failed: " + e.message);
+      setPreview(null);
+    }
+  }
+
+  async function runExport() {
+    setExportState({ open: true, running: true, result: null });
+    try {
+      const r = await api("/api/export", { project, force });
+      setExportState({ open: true, running: false, result: r });
+      if (r && r.ok) showToast("Export finished: " + fmtInt(r.written) + " written.", "info");
+    } catch (e) {
+      setExportState({ open: true, running: false, result: { ok: false, detail: e.message, issues: [] } });
+    }
+  }
+
+  function pickIssue(iss) {
+    const id = iss.edge_id || iss.node_id;
+    if (id) setSelectedId(id);
+    else if (iss.field) {
+      // Fall back: highlight the matching target or source field node.
+      if (tgtFields.some((f) => f.name === iss.field)) setSelectedId("tgt:" + iss.field);
+      else if (srcFields.some((f) => f.name === iss.field)) setSelectedId("src:" + iss.field);
+    }
+  }
+
+  const canvasKey = project.source.layer + "|" + project.target.layer + "|" + project.target.mode +
+    "|" + srcFields.length + "|" + tgtFields.length;
+
+  /* ---- render ---- */
+  return (
+    <div className="app">
+      {/* top bar */}
+      <div className="topbar">
+        <div className="grp">
+          <span className="lbl">Source</span>
+          <input
+            className="path" type="text" placeholder="C:/data/old.gdb"
+            value={srcPathInput} onChange={(e) => setSrcPathInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") openSource(); }}
+          />
+          <button onClick={openSource}>Open</button>
+          <select
+            value={project.source.layer}
+            onChange={(e) => selectSourceLayer(e.target.value)}
+            disabled={!sourceSchema}
+          >
+            <option value="">layer…</option>
+            {(sourceSchema ? sourceSchema.layers : []).map((l) => (
+              <option key={l.name} value={l.name}>{l.name} ({fmtInt(l.feature_count)})</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="grp">
+          <span className="lbl">Target</span>
+          <input
+            className="path" type="text" placeholder="C:/data/new.gdb"
+            value={tgtPathInput}
+            onChange={(e) => {
+              const v = e.target.value;
+              setTgtPathInput(v);
+              // In "new" mode there's no server-side Open step (the gdb
+              // doesn't exist yet), so keep project.target.gdb_path live in
+              // sync on every keystroke. Re-clicking "New layer…" just to
+              // pick up a path edit would otherwise be the only way to sync
+              // it, and that resets target.schema.fields from the source
+              // schema, destroying any custom field edits made in between.
+              if (project.target.mode === "new") {
+                updateProject((p) => { p.target.gdb_path = v; });
+              }
+            }}
+            onKeyDown={(e) => { if (e.key === "Enter") openTarget(); }}
+          />
+          <button onClick={openTarget}>Open</button>
+          {project.target.mode === "new" ? (
+            <input
+              type="text" style={{ width: 130 }} placeholder="new layer name"
+              value={project.target.layer}
+              onChange={(e) => {
+                const v = e.target.value;
+                updateProject((p) => {
+                  p.target.layer = v;
+                  if (p.target.schema) p.target.schema.name = v;
+                });
+              }}
+            />
+          ) : (
+            <select
+              value={project.target.layer}
+              onChange={(e) => selectTargetLayer(e.target.value)}
+              disabled={!targetSchema}
+            >
+              <option value="">layer…</option>
+              {(targetSchema ? targetSchema.layers : []).map((l) => (
+                <option key={l.name} value={l.name}>{l.name}</option>
+              ))}
+            </select>
+          )}
+          <button onClick={startNewLayer} title="Define a brand-new target layer schema">New layer…</button>
+        </div>
+
+        <div className="grp">
+          <span className="lbl">Project</span>
+          <input
+            type="text" style={{ width: 120 }} placeholder="name"
+            value={projName} onChange={(e) => setProjName(e.target.value)}
+          />
+          <button onClick={saveProject}>Save</button>
+          <div className="relwrap">
+            <button onClick={toggleLoadMenu}>Load ▾</button>
+            {projList !== null ? (
+              <div className="menu">
+                {!projList.length ? <div className="empty">No saved projects.</div> : null}
+                {projList.map((p) => (
+                  <div className="mi" key={p.path} onClick={() => loadProject(p)}>
+                    <span>{p.name}</span>
+                    <span className="sub">{p.modified}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="grp right">
+          <button onClick={runPreview} disabled={!ready}>Preview</button>
+          <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--muted)" }}>
+            <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} style={{ width: "auto" }} />
+            force
+          </label>
+          <button
+            className="primary"
+            disabled={!ready || (errorCount > 0 && !force)}
+            onClick={() => setExportState({ open: true, running: false, result: null })}
+            title={errorCount > 0 ? errorCount + " validation error(s)" : "Export"}
+          >
+            Export{errorCount > 0 ? " (" + errorCount + " ✗)" : ""}
+          </button>
+        </div>
+      </div>
+
+      {/* main area */}
+      <div className="main">
+        <div className="canvaswrap">
+          <div className="toolbar">
+            <span className="tt">Transforms:</span>
+            {transforms.map((t) => (
+              <button
+                key={t.name} className="tbtn"
+                onClick={() => addTransform(t)}
+                title={t.name + " · inputs " + inputCounts(t).min + ".." + inputCounts(t).max + " · out " + String(t.output_type)}
+              >
+                {t.label || t.name}
+              </button>
+            ))}
+            {!transforms.length ? (
+              <button className="tbtn" onClick={loadTransforms}>Reload transforms</button>
+            ) : null}
+          </div>
+          <div className="rfhost">
+            <ReactFlowCanvas
+              key={canvasKey}
+              nodes={rfNodes}
+              edges={rfEdges}
+              nodeTypes={nodeTypes}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              onNodeDragStop={onNodeDragStop}
+              onNodeClick={(e, n) => setSelectedId(n.id)}
+              onEdgeClick={(e, ed) => setSelectedId(ed.id)}
+              onPaneClick={() => setSelectedId(null)}
+              fitView
+              minZoom={0.15}
+              maxZoom={2}
+              deleteKeyCode={["Delete", "Backspace"]}
+              defaultEdgeOptions={{ type: "default" }}
+            >
+              <Background color="#252b36" gap={22} />
+              <Controls />
+            </ReactFlowCanvas>
+          </div>
+        </div>
+
+        {project.target.mode === "new" && project.target.schema ? (
+          <NewLayerEditor
+            project={project}
+            sourceSchema={sourceSchema}
+            targetSchema={targetSchema}
+            updateProject={updateProject}
+          />
+        ) : null}
+
+        {selectedId ? (
+          <Inspector
+            project={project}
+            selectedId={selectedId}
+            transforms={transforms}
+            sourceSchema={sourceSchema}
+            targetSchema={targetSchema}
+            profiles={profiles}
+            issues={issues}
+            updateProject={updateProject}
+            onClose={() => setSelectedId(null)}
+            onDelete={removeGraphItem}
+          />
+        ) : null}
+      </div>
+
+      {/* bottom validation panel */}
+      <ValidationPanel
+        issues={issues}
+        open={valOpen}
+        setOpen={setValOpen}
+        onPick={pickIssue}
+        validating={validating}
+      />
+
+      {/* modals */}
+      <PreviewModal
+        preview={preview}
+        project={project}
+        selectedId={selectedId}
+        onClose={() => setPreview(null)}
+      />
+      <ExportDialog
+        exportState={exportState}
+        errorCount={errorCount}
+        force={force}
+        setForce={setForce}
+        onRun={runExport}
+        onClose={() => setExportState(null)}
+        project={project}
+      />
+
+      {/* toasts */}
+      <div className="toasts">
+        {toasts.map((t) => (
+          <div key={t.id} className={"toast " + t.kind}>{t.msg}</div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
