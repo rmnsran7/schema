@@ -985,9 +985,16 @@ function PreviewModal({ preview, project, selectedId, onClose }) {
 
 /* ---------------- Export dialog ---------------- */
 
-function ExportDialog({ exportState, errorCount, force, setForce, onRun, onClose, project }) {
+function ExportDialog({
+  exportState, errorCount, force, setForce, onRun, onClose, project,
+  mergeAsNew, setMergeAsNew, mergeName, setMergeName, onRenameNew,
+}) {
   if (!exportState || !exportState.open) return null;
   const r = exportState.result;
+  const existingMode = project.target.mode === "existing";
+  const outName = existingMode
+    ? (mergeAsNew ? mergeName : project.target.layer)
+    : project.target.layer;
   return (
     <div className="overlay" onClick={exportState.running ? undefined : onClose}>
       <div className="modal small" onClick={(e) => e.stopPropagation()}>
@@ -1000,9 +1007,36 @@ function ExportDialog({ exportState, errorCount, force, setForce, onRun, onClose
             <div>
               <p style={{ marginTop: 0 }}>
                 Write <b>{project.source.layer}</b> from <span className="mono">{project.source.gdb_path}</span><br />
-                into <b>{project.target.layer}</b> in <span className="mono">{project.target.gdb_path}</span>
-                {project.target.mode === "new" ? " (new layer)" : " (existing layer)"}?
+                into <b>{outName}</b> in <span className="mono">{project.target.gdb_path}</span>
+                {existingMode && !mergeAsNew ? " (append into existing layer)" : " (new layer)"}?
               </p>
+              {existingMode ? (
+                <div style={{ marginBottom: 8 }}>
+                  <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
+                    <input
+                      type="checkbox" checked={mergeAsNew} style={{ width: "auto" }}
+                      onChange={(e) => setMergeAsNew(e.target.checked)}
+                    />
+                    Create a NEW merged layer (keeps ALL attributes from both layers — mapped and unmapped)
+                  </label>
+                  {mergeAsNew ? (
+                    <div className="formrow" style={{ marginLeft: 22 }}>
+                      <label>new layer name</label>
+                      <input type="text" value={mergeName} onChange={(e) => setMergeName(e.target.value)} />
+                    </div>
+                  ) : (
+                    <p className="muted" style={{ marginLeft: 22 }}>
+                      Appending writes ONLY the mapped fields into the existing layer; unmapped
+                      source attributes are dropped. Tick the box above to keep everything.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="formrow">
+                  <label>layer name</label>
+                  <input type="text" value={project.target.layer} onChange={(e) => onRenameNew(e.target.value)} />
+                </div>
+              )}
               {errorCount > 0 ? (
                 <p className="sev-err-txt">{errorCount} validation error{errorCount > 1 ? "s" : ""} present — export will be refused unless forced.</p>
               ) : <p className="muted">No blocking errors.</p>}
@@ -1074,6 +1108,11 @@ function App() {
   const [preview, setPreview] = useState(null);
   const [exportState, setExportState] = useState(null);
   const [force, setForce] = useState(false);
+  // Export-dialog options: when the target is an existing layer, default to
+  // exporting a NEW merged layer (all attributes from both layers) under
+  // this name instead of appending into the existing one.
+  const [mergeAsNew, setMergeAsNew] = useState(true);
+  const [mergeName, setMergeName] = useState("");
   const [valOpen, setValOpen] = useState(true);
   const [srcPathInput, setSrcPathInput] = useState("");
   const [tgtPathInput, setTgtPathInput] = useState("");
@@ -1158,53 +1197,63 @@ function App() {
     });
   }
 
-  function startNewLayer() {
+  // Inputs the merge needs, computed from current UI state: the source
+  // layer, the existing target layer acting as a schema template (only when
+  // one is selected in "existing" mode), and the combined domain list.
+  function mergeInputs() {
     const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
-    // When an existing target layer is selected, the new layer's schema is
-    // the UNION of that layer's fields and the source layer's fields
-    // (deduped by case-insensitive name, target's definition wins). All
-    // fields are included by default; the ✕ button in the editor excludes
-    // one (and drops its edges). Unmapped fields that have a same-named
-    // source field get an automatic passthrough edge so their data copies
-    // over as-is; existing user mappings (matched fields) are kept.
     const tmplLayer = (project.target.mode === "existing" && targetSchema)
       ? targetSchema.layers.find((l) => l.name === project.target.layer)
       : null;
     const srcDomains = (sourceSchema && sourceSchema.domains) || [];
     const tgtDomains = ((targetSchema && targetSchema.domains) || [])
       .filter((d) => !srcDomains.some((s) => s.name === d.name));
-    const allDomains = srcDomains.concat(tgtDomains);
-    updateProject((p) => {
-      p.target.mode = "new";
-      p.target.gdb_path = p.target.gdb_path || tgtPathInput;
-      const name = tmplLayer
-        ? tmplLayer.name + "_merged"
-        : (p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer"));
-      p.target.layer = name;
+    return { srcLayer, tmplLayer, allDomains: srcDomains.concat(tgtDomains) };
+  }
 
-      const merged = tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [];
-      const seen = {};
-      merged.forEach((f) => { seen[f.name.toLowerCase()] = true; });
-      (srcLayer ? srcLayer.fields : []).forEach((f) => {
-        if (!seen[f.name.toLowerCase()]) {
-          merged.push(JSON.parse(JSON.stringify(f)));
-          seen[f.name.toLowerCase()] = true;
-        }
-      });
+  // Turn project `p` (mutated in place) into a "new"-mode merged layer:
+  // schema = UNION of the template layer's fields and the source layer's
+  // fields (deduped by case-insensitive name, template definition wins), so
+  // mapped AND unmapped attributes from BOTH layers are all present by
+  // default; the ✕ button in the editor excludes one (and drops its edges).
+  // Unmapped fields with a same-named source field get an automatic
+  // passthrough edge; existing user mappings are kept. Deterministic:
+  // callers rely on two runs over equal inputs producing equal projects.
+  function applyMergeToNew(p, srcLayer, tmplLayer, allDomains, newName) {
+    p.target.mode = "new";
+    p.target.gdb_path = p.target.gdb_path || tgtPathInput;
+    const name = (newName && newName.trim())
+      || (tmplLayer ? tmplLayer.name + "_merged"
+          : (p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer")));
+    p.target.layer = name;
 
-      p.target.schema = {
-        name,
-        geometry_type: srcLayer ? srcLayer.geometry_type : (tmplLayer ? tmplLayer.geometry_type : "None"),
-        crs: srcLayer ? srcLayer.crs : (tmplLayer ? tmplLayer.crs : ""),
-        feature_count: 0,
-        fields: merged,
-      };
-      const used = {};
-      p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
-      p.target.domains = allDomains.filter((d) => used[d.name]);
-
-      autoMapByName(p, srcLayer);
+    const merged = tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [];
+    const seen = {};
+    merged.forEach((f) => { seen[f.name.toLowerCase()] = true; });
+    (srcLayer ? srcLayer.fields : []).forEach((f) => {
+      if (!seen[f.name.toLowerCase()]) {
+        merged.push(JSON.parse(JSON.stringify(f)));
+        seen[f.name.toLowerCase()] = true;
+      }
     });
+
+    p.target.schema = {
+      name,
+      geometry_type: srcLayer ? srcLayer.geometry_type : (tmplLayer ? tmplLayer.geometry_type : "None"),
+      crs: srcLayer ? srcLayer.crs : (tmplLayer ? tmplLayer.crs : ""),
+      feature_count: 0,
+      fields: merged,
+    };
+    const used = {};
+    p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
+    p.target.domains = allDomains.filter((d) => used[d.name]);
+
+    autoMapByName(p, srcLayer);
+  }
+
+  function startNewLayer() {
+    const { srcLayer, tmplLayer, allDomains } = mergeInputs();
+    updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, null));
   }
 
   // Create a direct passthrough edge for every target-schema field that has
@@ -1529,9 +1578,21 @@ function App() {
   }
 
   async function runExport() {
+    // Default behavior when an EXISTING target layer is selected: don't
+    // append into it — build the merged new layer (all attributes from both
+    // layers, name chosen in the dialog) and export that. The same merge is
+    // applied to React state so the canvas shows exactly what was exported.
+    let effective = project;
+    if (project.target.mode === "existing" && mergeAsNew) {
+      const { srcLayer, tmplLayer, allDomains } = mergeInputs();
+      const draft = JSON.parse(JSON.stringify(project));
+      applyMergeToNew(draft, srcLayer, tmplLayer, allDomains, mergeName);
+      effective = draft;
+      updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, mergeName));
+    }
     setExportState({ open: true, running: true, result: null });
     try {
-      const r = await api("/api/export", { project, force });
+      const r = await api("/api/export", { project: effective, force });
       setExportState({ open: true, running: false, result: r });
       if (r && r.ok) showToast("Export finished: " + fmtInt(r.written) + " written.", "info");
     } catch (e) {
@@ -1666,7 +1727,11 @@ function App() {
           <button
             className="primary"
             disabled={!ready || (errorCount > 0 && !force)}
-            onClick={() => setExportState({ open: true, running: false, result: null })}
+            onClick={() => {
+              setMergeAsNew(true);
+              setMergeName((project.target.layer || "Layer") + "_merged");
+              setExportState({ open: true, running: false, result: null });
+            }}
             title={errorCount > 0 ? errorCount + " validation error(s)" : "Export"}
           >
             Export{errorCount > 0 ? " (" + errorCount + " ✗)" : ""}
@@ -1766,6 +1831,14 @@ function App() {
         onRun={runExport}
         onClose={() => setExportState(null)}
         project={project}
+        mergeAsNew={mergeAsNew}
+        setMergeAsNew={setMergeAsNew}
+        mergeName={mergeName}
+        setMergeName={setMergeName}
+        onRenameNew={(v) => updateProject((p) => {
+          p.target.layer = v;
+          if (p.target.schema) p.target.schema.name = v;
+        })}
       />
 
       {/* toasts */}
