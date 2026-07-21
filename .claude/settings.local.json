@@ -36,7 +36,8 @@
       "Bash(.venv/Scripts/python.exe -c \"import ast; ast.parse\\(open\\('backend/profiler.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")",
       "Bash(\".venv/Scripts/python.exe\" -m backend.schema_reader test_data/sample.gdb)",
       "Bash(rm -f cache/*.duckdb)",
-      "Bash(\".venv/Scripts/python.exe\" -m backend.profiler test_data/sample.gdb Roads_Sample)"
+      "Bash(\".venv/Scripts/python.exe\" -m backend.profiler test_data/sample.gdb Roads_Sample)",
+      "Bash(.venv/Scripts/python.exe -m backend.transforms)"
     ]
   }
 }
