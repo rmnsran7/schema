@@ -1,5 +1,4 @@
 pyogrio
-gdal
 pyarrow
 duckdb
 fastapi
