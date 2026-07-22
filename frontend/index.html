@@ -338,14 +338,15 @@ function initialProject() {
 }
 
 /* ---------------- Domain display helpers ----------------
-   Field TYPES always follow the actual stored values (int32 code 1, not the
-   text "Active"); domains are display metadata. Wherever a value is shown in
-   the UI, prefer the coded-value label when the field has a coded domain. */
+   Domains are TARGET-side only: source-layer domains are never read or
+   displayed anywhere in this app (a source field's raw stored value is
+   always shown as-is). Field TYPES always follow the actual stored values
+   (int32 code 1, not the text "Active"); wherever a TARGET value is shown,
+   prefer the coded-value label when the target field has a coded domain. */
 
 function domainPool(project, sourceSchema, targetSchema) {
   const byName = {};
   [
-    (sourceSchema && sourceSchema.domains) || [],
     (targetSchema && targetSchema.domains) || [],
     (project && project.target && project.target.domains) || [],
   ].forEach((list) => list.forEach((d) => { if (!byName[d.name]) byName[d.name] = d; }));
@@ -501,7 +502,6 @@ const SourceFieldNode = React.memo(function SourceFieldNode({ data, selected }) 
       <div className="fname" title={f.alias || f.name}>{f.name}</div>
       <div className="fmeta">
         <span className="badge type">{f.type}{f.type === "text" && f.length ? "(" + f.length + ")" : ""}</span>
-        {f.domain ? <span className="badge dom" title={"domain: " + f.domain}>dom</span> : null}
         {nulls !== null ? <span className="badge nulls" title={fmtInt(p.null_count) + " nulls"}>{nulls}% null</span> : null}
       </div>
       <Handle type="source" position={Position.Right} id="out" />
@@ -654,10 +654,20 @@ function ParamForm({ node, reg, updateProject }) {
   );
 }
 
-/* ---------------- Domain map editor ---------------- */
+/* ---------------- Domain map editor ----------------
+   Domains are TARGET-side only (see domainPool). Unique SOURCE values come
+   only from the profiler (raw stored values, no source-domain decoding).
+   The user can browse/map against ANY target domain (not just the one the
+   connected target field happens to have assigned), and can define a brand
+   new target domain, or add a new code to one, right from this panel. */
 
 function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, updateProject }) {
   const [newVal, setNewVal] = useState("");
+  const [newDomainOpen, setNewDomainOpen] = useState(false);
+  const [newDomainName, setNewDomainName] = useState("");
+  const [newDomainType, setNewDomainType] = useState("int32");
+  const [newCode, setNewCode] = useState("");
+  const [newCodeLabel, setNewCodeLabel] = useState("");
   const dm = project.domain_maps.find((d) => d.id === node.params.map_id);
 
   // Incoming edge -> source field feeding this node.
@@ -671,7 +681,8 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
     if (f.kind === "src") srcField = f.field;
   }
 
-  // Outgoing edge -> target field -> its domain codes.
+  // Outgoing edge -> target field (just used to pick a sensible default
+  // domain to browse; mapping is NOT restricted to this field's domain).
   let tgtFieldName = null;
   const outEdge = project.edges.find((e) => {
     const f = parseEndpoint(e.from);
@@ -683,48 +694,38 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
   }
   const tgtFields = getTargetFields(project, targetSchema);
   const tgtField = tgtFieldName ? tgtFields.find((f) => f.name === tgtFieldName) : null;
-  let tgtDomain = null;
-  if (tgtField && tgtField.domain) {
-    const pool = project.target.mode === "new" ? project.target.domains : ((targetSchema && targetSchema.domains) || []);
-    tgtDomain = pool.find((d) => d.name === tgtField.domain) || null;
-    if (!tgtDomain && sourceSchema) {
-      tgtDomain = (sourceSchema.domains || []).find((d) => d.name === tgtField.domain) || null;
-    }
-  }
-  const codeOptions = tgtDomain && tgtDomain.kind === "coded" && tgtDomain.coded_values
-    ? Object.keys(tgtDomain.coded_values) : null;
+  const canEditDomains = project.target.mode === "new";
 
-  // Distinct source values: profile top_values first, else source field's own domain codes.
+  // Every domain known on the TARGET side (new-mode project domains, or the
+  // existing target layer's real domains) -- browsable regardless of which
+  // field they happen to be assigned to.
+  const targetDomainPool = project.target.mode === "new"
+    ? (project.target.domains || [])
+    : ((targetSchema && targetSchema.domains) || []);
+
+  const [browseDomain, setBrowseDomain] = useState(() => (tgtField && tgtField.domain) || "");
+  useEffect(() => {
+    if (browseDomain && targetDomainPool.some((d) => d.name === browseDomain)) return;
+    setBrowseDomain((tgtField && tgtField.domain) || (targetDomainPool[0] ? targetDomainPool[0].name : ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id, tgtFieldName]);
+
+  const selectedDomain = targetDomainPool.find((d) => d.name === browseDomain) || null;
+  const codeOptions = selectedDomain && selectedDomain.kind === "coded" && selectedDomain.coded_values
+    ? Object.keys(selectedDomain.coded_values) : null;
+
+  // Distinct source values: profiler top_values only (raw stored values;
+  // no source-domain lookups per owner instruction).
   const profile = srcField ? profiles[project.source.layer + ":" + srcField] : null;
   let sourceValues = []; // [{value, count|null}]
   if (profile && Array.isArray(profile.top_values) && profile.top_values.length) {
     sourceValues = profile.top_values.map((tv) => ({ value: String(tv.value), count: tv.count }));
-  } else if (srcField && sourceSchema) {
-    const sl = sourceSchema.layers.find((l) => l.name === project.source.layer);
-    const sf = sl ? sl.fields.find((f) => f.name === srcField) : null;
-    if (sf && sf.domain) {
-      const sd = (sourceSchema.domains || []).find((d) => d.name === sf.domain);
-      if (sd && sd.coded_values) {
-        sourceValues = Object.keys(sd.coded_values).map((k) => ({ value: k, count: null }));
-      }
-    }
   }
   // Include already-mapped values that aren't in the list (e.g. loaded project).
   if (dm) {
     Object.keys(dm.value_map).forEach((k) => {
       if (!sourceValues.some((sv) => sv.value === k)) sourceValues.push({ value: k, count: null });
     });
-  }
-
-  // When the SOURCE field itself has a coded domain, show each raw value's
-  // domain label next to it — the mapping still operates on the raw stored
-  // values (types follow actual values, domains are display metadata).
-  const domPool = domainPool(project, sourceSchema, targetSchema);
-  let srcDomainName = null;
-  if (srcField && sourceSchema) {
-    const sl2 = sourceSchema.layers.find((l) => l.name === project.source.layer);
-    const sf2 = sl2 ? sl2.fields.find((f) => f.name === srcField) : null;
-    srcDomainName = sf2 && sf2.domain ? sf2.domain : null;
   }
 
   const mutateDm = (fn) => {
@@ -739,6 +740,32 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
       }
       fn(d);
     });
+  };
+
+  const addNewDomain = () => {
+    const name = newDomainName.trim();
+    if (!name) return;
+    updateProject((p) => {
+      if (!p.target.domains) p.target.domains = [];
+      if (p.target.domains.some((d) => d.name === name)) return;
+      p.target.domains.push({ name, kind: "coded", field_type: newDomainType, coded_values: {}, range: null });
+    });
+    setBrowseDomain(name);
+    setNewDomainName("");
+    setNewDomainOpen(false);
+  };
+
+  const addCodeToSelectedDomain = () => {
+    const code = newCode.trim();
+    if (!code || !selectedDomain) return;
+    updateProject((p) => {
+      const d = (p.target.domains || []).find((x) => x.name === selectedDomain.name);
+      if (!d) return;
+      if (!d.coded_values) d.coded_values = {};
+      d.coded_values[code] = newCodeLabel;
+    });
+    setNewCode("");
+    setNewCodeLabel("");
   };
 
   if (!dm) {
@@ -757,7 +784,6 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
         <span className="k">map id</span><span className="mono">{dm.id}</span>
         <span className="k">source field</span><span>{srcField || <span className="muted">not connected</span>}</span>
         <span className="k">target field</span><span>{tgtFieldName || <span className="muted">not connected</span>}</span>
-        <span className="k">target domain</span><span>{tgtDomain ? tgtDomain.name : <span className="muted">none</span>}</span>
       </div>
       <div className="formrow">
         <label>unmapped policy</label>
@@ -767,6 +793,58 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
           <option value="passthrough">passthrough</option>
         </select>
       </div>
+      <div className="formrow">
+        <label>target domain to map against (any domain in the target layer)</label>
+        <select value={browseDomain} onChange={(e) => setBrowseDomain(e.target.value)}>
+          <option value="">— free text (no domain) —</option>
+          {targetDomainPool.map((d) => <option key={d.name} value={d.name}>{d.name}</option>)}
+        </select>
+        {tgtField && tgtField.domain && tgtField.domain !== browseDomain ? (
+          <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+            Note: target field '{tgtFieldName}' is assigned domain '{tgtField.domain}'; you're mapping
+            against a different domain ('{browseDomain || "none"}').
+          </div>
+        ) : null}
+      </div>
+      {canEditDomains ? (
+        !newDomainOpen ? (
+          <button onClick={() => setNewDomainOpen(true)} style={{ marginBottom: 8 }}>+ New domain…</button>
+        ) : (
+          <div className="exbox" style={{ marginBottom: 8 }}>
+            <div className="formrow">
+              <label>new domain name</label>
+              <input type="text" value={newDomainName} onChange={(e) => setNewDomainName(e.target.value)} />
+            </div>
+            <div className="formrow">
+              <label>code type</label>
+              <select value={newDomainType} onChange={(e) => setNewDomainType(e.target.value)}>
+                {FIELD_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button className="primary" onClick={addNewDomain}>Create</button>
+              <button onClick={() => setNewDomainOpen(false)}>Cancel</button>
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>
+          Adding/editing domains requires a "new" target layer (an existing target's schema and domains are never modified).
+        </div>
+      )}
+      {selectedDomain && selectedDomain.kind === "coded" && canEditDomains ? (
+        <div className="dmrow" style={{ marginBottom: 10 }}>
+          <input
+            type="text" placeholder="new code" style={{ width: 70 }}
+            value={newCode} onChange={(e) => setNewCode(e.target.value)}
+          />
+          <input
+            type="text" placeholder="label" style={{ flex: 1 }}
+            value={newCodeLabel} onChange={(e) => setNewCodeLabel(e.target.value)}
+          />
+          <button onClick={addCodeToSelectedDomain}>+ Add code to '{selectedDomain.name}'</button>
+        </div>
+      ) : null}
       <div className="h2">Value mapping</div>
       {!sourceValues.length ? (
         <div className="muted" style={{ marginBottom: 6 }}>
@@ -774,14 +852,10 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
           Add values manually below.
         </div>
       ) : null}
-      {sourceValues.map((sv) => {
-        const lbl = domainLabel(domPool, srcDomainName, sv.value);
-        return (
+      {sourceValues.map((sv) => (
         <div className="dmrow" key={sv.value}>
           <span className="sv mono" title={sv.value}>
-            {sv.value === "" ? <span className="muted">(empty)</span>
-              : lbl !== null ? <span>{lbl} <span className="muted">({sv.value})</span></span>
-              : sv.value}
+            {sv.value === "" ? <span className="muted">(empty)</span> : sv.value}
           </span>
           {sv.count !== null ? <span className="cnt">×{fmtInt(sv.count)}</span> : null}
           {codeOptions ? (
@@ -794,7 +868,7 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
             >
               <option value="">— unmapped —</option>
               {codeOptions.map((c) => (
-                <option key={c} value={c}>{c} · {tgtDomain.coded_values[c]}</option>
+                <option key={c} value={c}>{c} · {selectedDomain.coded_values[c]}</option>
               ))}
             </select>
           ) : (
@@ -808,8 +882,7 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
             />
           )}
         </div>
-        );
-      })}
+      ))}
       <div className="dmrow" style={{ marginTop: 8 }}>
         <input
           type="text" placeholder="add source value…" style={{ flex: 1 }}
@@ -902,7 +975,9 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
             <span className="k">alias</span><span>{field.alias || <span className="muted">—</span>}</span>
             <span className="k">nullable</span><span>{String(field.nullable)}</span>
             <span className="k">default</span><span>{field.default === null || field.default === undefined ? <span className="muted">—</span> : String(field.default)}</span>
-            <span className="k">domain</span><span>{field.domain || <span className="muted">—</span>}</span>
+            {isTgtField ? (
+              <React.Fragment><span className="k">domain</span><span>{field.domain || <span className="muted">—</span>}</span></React.Fragment>
+            ) : null}
           </div>
         ) : <div className="muted">Field not found in schema.</div>}
         {profile && typeof profile.count === "number" ? (
@@ -921,20 +996,12 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
             {Array.isArray(profile.top_values) && profile.top_values.length ? (
               <div>
                 <div className="h2">Top values</div>
-                {profile.top_values.map((tv, i) => {
-                  const lbl = domainLabel(
-                    domainPool(project, sourceSchema, targetSchema),
-                    field && field.domain, tv.value
-                  );
-                  return (
-                    <div className="dmrow" key={i}>
-                      <span className="sv mono" title={"stored value: " + String(tv.value)}>
-                        {lbl !== null ? <span>{lbl} <span className="muted">({String(tv.value)})</span></span> : String(tv.value)}
-                      </span>
-                      <span className="cnt">×{fmtInt(tv.count)}</span>
-                    </div>
-                  );
-                })}
+                {profile.top_values.map((tv, i) => (
+                  <div className="dmrow" key={i}>
+                    <span className="sv mono" title={String(tv.value)}>{String(tv.value)}</span>
+                    <span className="cnt">×{fmtInt(tv.count)}</span>
+                  </div>
+                ))}
               </div>
             ) : null}
           </div>
@@ -972,10 +1039,14 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
 
 function NewLayerEditor({ project, sourceSchema, targetSchema, updateProject, onClose }) {
   const schema = project.target.schema;
-  const srcDomains = (sourceSchema && sourceSchema.domains) || [];
-  const tgtDomains = ((targetSchema && targetSchema.domains) || [])
-    .filter((d) => !srcDomains.some((s) => s.name === d.name));
-  const allDomains = srcDomains.concat(tgtDomains);
+  // Domain assignment offers TARGET-side domains only (the existing target
+  // layer's real domains, plus any already added to this project -- e.g.
+  // via the domain map editor's "+ New domain" -- never source domains).
+  const tgtSchemaDomains = (targetSchema && targetSchema.domains) || [];
+  const projectDomains = project.target.domains || [];
+  const allDomains = tgtSchemaDomains.concat(
+    projectDomains.filter((d) => !tgtSchemaDomains.some((s) => s.name === d.name))
+  );
 
   const mutate = (fn) => {
     updateProject((p) => {
@@ -1503,10 +1574,14 @@ function App() {
     } else if (project.target.mode === "new" && project.target.schema) {
       tmplLayer = project.target.schema; // already LayerSchema-shaped
     }
-    const srcDomains = (sourceSchema && sourceSchema.domains) || [];
-    const tgtDomains = ((targetSchema && targetSchema.domains) || [])
-      .filter((d) => !srcDomains.some((s) => s.name === d.name));
-    return { srcLayer, tmplLayer, allDomains: srcDomains.concat(tgtDomains) };
+    // TARGET-side domains only (existing target layer's real domains, plus
+    // any already added to this project) -- source domains are never used.
+    const tgtSchemaDomains = (targetSchema && targetSchema.domains) || [];
+    const projectDomains = project.target.domains || [];
+    const allDomains = tgtSchemaDomains.concat(
+      projectDomains.filter((d) => !tgtSchemaDomains.some((s) => s.name === d.name))
+    );
+    return { srcLayer, tmplLayer, allDomains };
   }
 
   // Turn project `p` (mutated in place) into a "new"-mode merged layer:
@@ -1536,7 +1611,10 @@ function App() {
     (srcLayer ? srcLayer.fields : []).forEach((f) => {
       if (seen[f.name.toLowerCase()]) return;
       if (usedSrc[f.name.toLowerCase()]) return;
-      merged.push(JSON.parse(JSON.stringify(f)));
+      // Strip any domain the source field happens to carry -- domains are
+      // target-side only in this app, so a freshly-added field starts with
+      // none (assign one from the target's domain pool if needed).
+      merged.push(Object.assign(JSON.parse(JSON.stringify(f)), { domain: null }));
       seen[f.name.toLowerCase()] = true;
     });
 
@@ -1578,7 +1656,10 @@ function App() {
     });
     (tmplLayer ? tmplLayer.fields : []).forEach((f) => {
       const k = f.name.toLowerCase();
-      if (byName[k]) byName[k].inTmpl = true;
+      // Template definition wins when a field exists on both sides (matches
+      // applyMergeToNew's merge rule) -- also ensures a re-added field's
+      // domain comes from the target def, never a stale source one.
+      if (byName[k]) { byName[k].inTmpl = true; byName[k].def = f; }
       else byName[k] = { name: f.name, def: f, inSrc: false, inTmpl: true };
     });
     return Object.keys(byName).sort().map((k) => byName[k]);
@@ -1627,7 +1708,13 @@ function App() {
       } else {
         ensureNewModeSchema(p);
         const exists = p.target.schema.fields.some((f) => f.name.toLowerCase() === cand.name.toLowerCase());
-        if (!exists) p.target.schema.fields.push(JSON.parse(JSON.stringify(cand.def)));
+        if (!exists) {
+          const copy = JSON.parse(JSON.stringify(cand.def));
+          // Domains are target-side only: a field def that came from the
+          // source layer never carries a domain assignment into the output.
+          if (!cand.inTmpl) copy.domain = null;
+          p.target.schema.fields.push(copy);
+        }
       }
     });
   }
