@@ -69,7 +69,23 @@
   .react-flow__controls button { background: var(--panel2); border-bottom: 1px solid var(--border); fill: var(--text); }
   .react-flow__controls button:hover { background: #2a3140; }
   .react-flow__attribution { background: transparent; color: #566; }
-  .react-flow__handle { width: 9px; height: 9px; background: var(--acc); border: 1px solid #0d1015; }
+  /* Big, easy-to-grab connection handles (16px visual, extra invisible
+     padding via ::after for an even larger hit area). */
+  .react-flow__handle {
+    width: 16px; height: 16px; background: var(--acc);
+    border: 2px solid #0d1015; border-radius: 50%;
+  }
+  .react-flow__handle::after {
+    content: ""; position: absolute; left: -8px; top: -8px;
+    width: 32px; height: 32px; border-radius: 50%;
+  }
+  .react-flow__handle:hover { background: #7db1ff; box-shadow: 0 0 0 3px rgba(79,143,247,0.35); }
+  .exbox {
+    background: #20262f; border: 1px solid var(--border); border-radius: 5px;
+    padding: 7px 9px; margin-top: 8px; font-size: 12px;
+  }
+  .exbox .exio { font-family: Consolas, "Courier New", monospace; font-size: 11.5px;
+    color: #9ec1ff; margin-top: 4px; white-space: pre-wrap; }
 
   .fnode {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 5px;
@@ -321,6 +337,157 @@ function initialProject() {
   };
 }
 
+/* ---------------- Domain display helpers ----------------
+   Field TYPES always follow the actual stored values (int32 code 1, not the
+   text "Active"); domains are display metadata. Wherever a value is shown in
+   the UI, prefer the coded-value label when the field has a coded domain. */
+
+function domainPool(project, sourceSchema, targetSchema) {
+  const byName = {};
+  [
+    (sourceSchema && sourceSchema.domains) || [],
+    (targetSchema && targetSchema.domains) || [],
+    (project && project.target && project.target.domains) || [],
+  ].forEach((list) => list.forEach((d) => { if (!byName[d.name]) byName[d.name] = d; }));
+  return byName;
+}
+
+function domainLabel(pool, domainName, value) {
+  if (!domainName || value === null || value === undefined) return null;
+  const d = pool[domainName];
+  if (!d || d.kind !== "coded" || !d.coded_values) return null;
+  const lbl = d.coded_values[String(value)];
+  return lbl === undefined ? null : lbl;
+}
+
+/* ---------------- Connection history (learning) ----------------
+   Every confirmed mapping (project save / successful export) is recorded in
+   localStorage: target field name -> [{src, chain, count}], where chain is
+   the ordered list of transform ops (with params; domain_map value maps
+   embedded) between source and target. "Apply history" (and the automatic
+   pass when a layer pair is first loaded with no edges) replays the most
+   frequent recorded connection for each still-unmapped target field. */
+
+const HISTORY_KEY = "gdbmapper_connection_history_v1";
+
+function loadConnHistory() {
+  try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || {}; } catch (e) { return {}; }
+}
+function saveConnHistory(h) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); } catch (e) { /* full/blocked: ignore */ }
+}
+
+// Walk back from a tgt: edge to its originating source field, collecting the
+// ordered op chain (source-side first). Multi-input ops follow their first
+// input port for provenance. Returns {src, chain} or null.
+function traceChain(project, tgtEdge) {
+  const nodeById = {}; project.nodes.forEach((n) => { nodeById[n.id] = n; });
+  const chain = [];
+  let from = tgtEdge.from;
+  for (let hop = 0; hop < 50; hop++) {
+    const ep = parseEndpoint(from);
+    if (ep.kind === "src") return { src: ep.field, chain: chain.reverse() };
+    if (ep.kind !== "node") return null;
+    const node = nodeById[ep.id];
+    if (!node) return null;
+    const params = {};
+    Object.keys(node.params || {}).forEach((k) => { if (!k.startsWith("_")) params[k] = node.params[k]; });
+    const step = { op: node.op, params };
+    if (node.op === "domain_map") {
+      const dm = project.domain_maps.find((d) => d.id === node.params.map_id);
+      if (dm) step.dm = { value_map: dm.value_map, unmapped: dm.unmapped };
+      delete step.params.map_id;
+    }
+    chain.push(step);
+    const ins = project.edges
+      .filter((e) => { const t = parseEndpoint(e.to); return t.kind === "node" && t.id === node.id; })
+      .sort((a, b) => String(parseEndpoint(a.to).port).localeCompare(String(parseEndpoint(b.to).port)));
+    if (!ins.length) return null; // constant-fed chain: no source provenance
+    from = ins[0].from;
+  }
+  return null;
+}
+
+function recordConnHistory(project) {
+  const hist = loadConnHistory();
+  project.edges.forEach((e) => {
+    const t = parseEndpoint(e.to);
+    if (t.kind !== "tgt") return;
+    const traced = traceChain(project, e);
+    if (!traced) return;
+    const tgtKey = t.field.toLowerCase();
+    const sig = traced.src.toLowerCase() + "|" + traced.chain.map((c) => c.op).join(">");
+    const list = hist[tgtKey] || (hist[tgtKey] = []);
+    let entry = list.find((x) => x.sig === sig);
+    if (!entry) { entry = { sig, src: traced.src, chain: traced.chain, count: 0 }; list.push(entry); }
+    entry.count += 1;
+    entry.chain = traced.chain; // refresh params to the latest confirmed version
+  });
+  saveConnHistory(hist);
+}
+
+// Apply the most frequent recorded connection to every unmapped target
+// field (mutates draft project p). Returns how many connections were made.
+function applyConnHistory(p, srcLayer, tgtFields) {
+  if (!srcLayer) return 0;
+  const hist = loadConnHistory();
+  const srcByLower = {};
+  srcLayer.fields.forEach((f) => { srcByLower[f.name.toLowerCase()] = f.name; });
+  const mapped = {};
+  p.edges.forEach((e) => { const t = parseEndpoint(e.to); if (t.kind === "tgt") mapped[t.field] = true; });
+
+  let made = 0;
+  tgtFields.forEach((tf, ti) => {
+    if (mapped[tf.name]) return;
+    const candidates = (hist[tf.name.toLowerCase()] || [])
+      .filter((c) => srcByLower[c.src.toLowerCase()])
+      .sort((a, b) => b.count - a.count);
+    if (!candidates.length) return;
+    const best = candidates[0];
+    const srcName = srcByLower[best.src.toLowerCase()];
+
+    let from = "src:" + srcName;
+    (best.chain || []).forEach((step, si) => {
+      const nid = nextId(p.nodes, "n");
+      const params = JSON.parse(JSON.stringify(step.params || {}));
+      if (step.op === "domain_map" && step.dm) {
+        const dmId = nextId(p.domain_maps, "dm");
+        p.domain_maps.push({ id: dmId, value_map: JSON.parse(JSON.stringify(step.dm.value_map || {})), unmapped: step.dm.unmapped || "null" });
+        params.map_id = dmId;
+      }
+      params._pos = [340 + si * 170, 40 + (ti % 9) * 74];
+      p.nodes.push({ id: nid, kind: step.op === "python_expr" ? "script" : "transform", op: step.op, params });
+      p.edges.push({ id: nextId(p.edges, "e"), from, to: "node:" + nid + ":" + (REGISTRY_FIRST_PORT[step.op] || "in") });
+      from = "node:" + nid + ":out";
+    });
+    p.edges.push({ id: nextId(p.edges, "e"), from, to: "tgt:" + tf.name });
+    made += 1;
+  });
+  return made;
+}
+
+// Ops whose first input port is named in0 (multi-input) instead of in.
+const REGISTRY_FIRST_PORT = { concat: "in0", coalesce: "in0" };
+
+/* ---------------- Per-op usage examples (shown in the Inspector) ------- */
+
+const OP_EXAMPLES = {
+  trim:        { how: "Removes whitespace from both ends of text.", io: "'  Main St  '  →  'Main St'" },
+  upper:       { how: "Converts text to UPPER CASE.", io: "'Main St'  →  'MAIN ST'" },
+  lower:       { how: "Converts text to lower case.", io: "'Main St'  →  'main st'" },
+  replace:     { how: "Replaces every occurrence of `find` with `repl`.", io: "find='ST', repl='STREET':  'MAIN ST'  →  'MAIN STREET'" },
+  concat:      { how: "Joins 2-4 inputs into one text value, with `separator` between them. Connect each input to its own port (in0, in1, …).", io: "separator=', ':  'Main St' + 'Springfield'  →  'Main St, Springfield'" },
+  split_part:  { how: "Splits text on `separator` and keeps the part at `index` (0 = first).", io: "separator=' ', index=0:  'Main St'  →  'Main'" },
+  cast:        { how: "Converts values to the chosen type. Use after transforms whose output type doesn't match the target field.", io: "to='int32':  '42' (text) → 42   ·   3.7 (float) → 3" },
+  round:       { how: "Rounds numbers to `digits` decimal places.", io: "digits=1:  3.14159  →  3.1" },
+  constant:    { how: "Outputs the same fixed value for every row (no input needed).", io: "value='COUNTY RD', type='text':  every row  →  'COUNTY RD'" },
+  coalesce:    { how: "Outputs the first non-null of its two inputs (in0, in1). Good for filling gaps with a fallback field or constant.", io: "(null, 'Unknown')  →  'Unknown'   ·   ('Oak Ave', 'Unknown')  →  'Oak Ave'" },
+  date_format: { how: "Formats a date/datetime as text using strftime codes (%Y year, %m month, %d day, %H:%M time).", io: "fmt='%Y-%m-%d':  2024-03-15 14:30  →  '2024-03-15'" },
+  date_parse:  { how: "Parses text into a datetime using strptime codes describing the CURRENT text layout.", io: "fmt='%m/%d/%Y':  '03/15/2024'  →  2024-03-15 00:00" },
+  domain_map:  { how: "Remaps each source value to a target value using the value map below. 'unmapped policy' controls values not in the map (null / error / passthrough).", io: "map {1→'ACT', 2→'INACT'}:  1  →  'ACT'" },
+  python_expr: { how: "Runs a Python expression per row. `value` is this input; `row` is a dict of ALL source fields (row['NAME']). math/re/str/int/float/round/len/datetime are available.", io: "\"value * 2 if value else None\":  21 → 42   ·   \"row['CITY'] + '-' + str(value)\"" },
+};
+
 /* ---------------- ReactFlow node components ---------------- */
 
 const SourceFieldNode = React.memo(function SourceFieldNode({ data, selected }) {
@@ -537,6 +704,17 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
     });
   }
 
+  // When the SOURCE field itself has a coded domain, show each raw value's
+  // domain label next to it — the mapping still operates on the raw stored
+  // values (types follow actual values, domains are display metadata).
+  const domPool = domainPool(project, sourceSchema, targetSchema);
+  let srcDomainName = null;
+  if (srcField && sourceSchema) {
+    const sl2 = sourceSchema.layers.find((l) => l.name === project.source.layer);
+    const sf2 = sl2 ? sl2.fields.find((f) => f.name === srcField) : null;
+    srcDomainName = sf2 && sf2.domain ? sf2.domain : null;
+  }
+
   const mutateDm = (fn) => {
     updateProject((p) => {
       const n = p.nodes.find((x) => x.id === node.id);
@@ -584,9 +762,15 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
           Add values manually below.
         </div>
       ) : null}
-      {sourceValues.map((sv) => (
+      {sourceValues.map((sv) => {
+        const lbl = domainLabel(domPool, srcDomainName, sv.value);
+        return (
         <div className="dmrow" key={sv.value}>
-          <span className="sv mono" title={sv.value}>{sv.value === "" ? <span className="muted">(empty)</span> : sv.value}</span>
+          <span className="sv mono" title={sv.value}>
+            {sv.value === "" ? <span className="muted">(empty)</span>
+              : lbl !== null ? <span>{lbl} <span className="muted">({sv.value})</span></span>
+              : sv.value}
+          </span>
           {sv.count !== null ? <span className="cnt">×{fmtInt(sv.count)}</span> : null}
           {codeOptions ? (
             <select
@@ -612,7 +796,8 @@ function DomainMapEditor({ project, node, sourceSchema, targetSchema, profiles, 
             />
           )}
         </div>
-      ))}
+        );
+      })}
       <div className="dmrow" style={{ marginTop: 8 }}>
         <input
           type="text" placeholder="add source value…" style={{ flex: 1 }}
@@ -654,6 +839,13 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
         </div>
         <div className="hr" />
         <ParamForm node={selNode} reg={reg} updateProject={updateProject} />
+        {OP_EXAMPLES[selNode.op] ? (
+          <div className="exbox">
+            <div style={{ fontWeight: 600, marginBottom: 2 }}>How to use</div>
+            <div>{OP_EXAMPLES[selNode.op].how}</div>
+            <div className="exio">{OP_EXAMPLES[selNode.op].io}</div>
+          </div>
+        ) : null}
         {selNode.op === "domain_map" ? (
           <div>
             <div className="hr" />
@@ -717,12 +909,20 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
             {Array.isArray(profile.top_values) && profile.top_values.length ? (
               <div>
                 <div className="h2">Top values</div>
-                {profile.top_values.map((tv, i) => (
-                  <div className="dmrow" key={i}>
-                    <span className="sv mono" title={String(tv.value)}>{String(tv.value)}</span>
-                    <span className="cnt">×{fmtInt(tv.count)}</span>
-                  </div>
-                ))}
+                {profile.top_values.map((tv, i) => {
+                  const lbl = domainLabel(
+                    domainPool(project, sourceSchema, targetSchema),
+                    field && field.domain, tv.value
+                  );
+                  return (
+                    <div className="dmrow" key={i}>
+                      <span className="sv mono" title={"stored value: " + String(tv.value)}>
+                        {lbl !== null ? <span>{lbl} <span className="muted">({String(tv.value)})</span></span> : String(tv.value)}
+                      </span>
+                      <span className="cnt">×{fmtInt(tv.count)}</span>
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
           </div>
@@ -758,7 +958,7 @@ function Inspector({ project, selectedId, transforms, sourceSchema, targetSchema
 
 /* ---------------- New-layer editor (right panel) ---------------- */
 
-function NewLayerEditor({ project, sourceSchema, targetSchema, updateProject }) {
+function NewLayerEditor({ project, sourceSchema, targetSchema, updateProject, onClose }) {
   const schema = project.target.schema;
   const srcDomains = (sourceSchema && sourceSchema.domains) || [];
   const tgtDomains = ((targetSchema && targetSchema.domains) || [])
@@ -780,7 +980,10 @@ function NewLayerEditor({ project, sourceSchema, targetSchema, updateProject }) 
   if (!schema) return null;
   return (
     <div className="sidepanel">
-      <div className="sphead"><span>New target layer</span></div>
+      <div className="sphead">
+        <span>Output layer fields</span>
+        <button className="xbtn" title="Collapse (reopen with the Fields button in the top bar)" onClick={onClose}>✕</button>
+      </div>
       <div className="spbody">
         <div className="formrow">
           <label>geometry type</label>
@@ -922,12 +1125,22 @@ function ValidationPanel({ issues, open, setOpen, onPick, validating }) {
 
 /* ---------------- Preview modal ---------------- */
 
-function PreviewModal({ preview, project, selectedId, onClose }) {
+function PreviewModal({ preview, project, selectedId, sourceSchema, targetSchema, onClose }) {
   if (!preview || !preview.open) return null;
   const d = preview.data;
   const selNode = project.nodes.find((n) => n.id === selectedId);
   const inter = d && selNode && d.intermediates ? d.intermediates[selNode.id] : null;
   const interLabel = selNode ? (selNode.op + " · " + selNode.id) : null;
+
+  // Columns whose target field has a coded domain render the domain LABEL
+  // instead of the raw stored value (raw value kept in the tooltip). The
+  // exported data still contains the raw values — types follow actual data.
+  const domPool = domainPool(project, sourceSchema, targetSchema);
+  const tgtFieldList = getTargetFields(project, targetSchema);
+  const colDomain = d ? d.columns.map((c) => {
+    const f = tgtFieldList.find((x) => x.name === c);
+    return f && f.domain ? f.domain : null;
+  }) : [];
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal preview" onClick={(e) => e.stopPropagation()}>
@@ -962,9 +1175,11 @@ function PreviewModal({ preview, project, selectedId, onClose }) {
                     <td className="muted">{ri + 1}</td>
                     {row.map((v, ci) => {
                       const txt = cellText(v);
+                      const lbl = txt === null ? null : domainLabel(domPool, colDomain[ci], v);
                       return (
-                        <td key={ci} className={txt === null ? "null" : ""} title={txt || ""}>
-                          {txt === null ? "null" : txt}
+                        <td key={ci} className={txt === null ? "null" : ""}
+                            title={lbl !== null ? "stored value: " + txt : (txt || "")}>
+                          {txt === null ? "null" : (lbl !== null ? lbl : txt)}
                         </td>
                       );
                     })}
@@ -1113,6 +1328,8 @@ function App() {
   // this name instead of appending into the existing one.
   const [mergeAsNew, setMergeAsNew] = useState(true);
   const [mergeName, setMergeName] = useState("");
+  // Output-fields side panel visibility (collapsible).
+  const [fieldsOpen, setFieldsOpen] = useState(true);
   const [valOpen, setValOpen] = useState(true);
   const [srcPathInput, setSrcPathInput] = useState("");
   const [tgtPathInput, setTgtPathInput] = useState("");
@@ -1198,13 +1415,18 @@ function App() {
   }
 
   // Inputs the merge needs, computed from current UI state: the source
-  // layer, the existing target layer acting as a schema template (only when
-  // one is selected in "existing" mode), and the combined domain list.
+  // layer, the layer acting as the schema template (the selected existing
+  // target layer, OR the current in-progress new-mode schema so repeated
+  // clicks add newly-relevant fields without wiping manual edits), and the
+  // combined domain list.
   function mergeInputs() {
     const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
-    const tmplLayer = (project.target.mode === "existing" && targetSchema)
-      ? targetSchema.layers.find((l) => l.name === project.target.layer)
-      : null;
+    let tmplLayer = null;
+    if (project.target.mode === "existing" && targetSchema) {
+      tmplLayer = targetSchema.layers.find((l) => l.name === project.target.layer) || null;
+    } else if (project.target.mode === "new" && project.target.schema) {
+      tmplLayer = project.target.schema; // already LayerSchema-shaped
+    }
     const srcDomains = (sourceSchema && sourceSchema.domains) || [];
     const tgtDomains = ((targetSchema && targetSchema.domains) || [])
       .filter((d) => !srcDomains.some((s) => s.name === d.name));
@@ -1251,9 +1473,38 @@ function App() {
     autoMapByName(p, srcLayer);
   }
 
-  function startNewLayer() {
+  // "Add unmatched fields": scan the source layer, keep every mapping the
+  // user already made, append all still-missing attributes from BOTH layers
+  // to the output schema, and auto-map the unmapped ones by name. Repeatable
+  // and non-destructive. In "existing" mode the layer name gets a _merged
+  // suffix (never modifies the existing layer); in "new" mode the current
+  // name is kept.
+  function addUnmatchedFields() {
     const { srcLayer, tmplLayer, allDomains } = mergeInputs();
-    updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, null));
+    if (!srcLayer) { showToast("Open a source layer first.", "warn"); return; }
+    const keepName = project.target.mode === "new" ? project.target.layer : null;
+    updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, keepName));
+  }
+
+  // "Apply history": wire every still-unmapped output field using the most
+  // frequent connection (incl. transform chains) recorded from previously
+  // saved/exported projects. Also runs automatically once per layer pair
+  // when there are no edges yet.
+  function applyHistory(silent) {
+    const { srcLayer } = mergeInputs();
+    const tf = getTargetFields(project, targetSchema);
+    if (!srcLayer || !tf.length) {
+      if (!silent) showToast("Open a source layer and pick/build a target first.", "warn");
+      return;
+    }
+    let made = 0;
+    updateProject((p) => { made = applyConnHistory(p, srcLayer, getTargetFields(p, targetSchema)); });
+    // `made` is set synchronously inside the state updater by React 18 for
+    // the toast below only in the common case; recompute defensively.
+    setTimeout(() => {
+      if (made > 0) showToast("Applied " + made + " connection(s) from history.", "info");
+      else if (!silent) showToast("No matching connections found in history.", "warn");
+    }, 50);
   }
 
   // Create a direct passthrough edge for every target-schema field that has
@@ -1521,6 +1772,7 @@ function App() {
     if (!projName) { showToast("Enter a project name.", "warn"); return; }
     try {
       const r = await api("/api/project/save", { name: projName, project });
+      recordConnHistory(project); // saved projects count as confirmed mappings
       showToast("Saved: " + r.path, "info");
     } catch (e) { showToast(e.message); }
   }
@@ -1594,7 +1846,10 @@ function App() {
     try {
       const r = await api("/api/export", { project: effective, force });
       setExportState({ open: true, running: false, result: r });
-      if (r && r.ok) showToast("Export finished: " + fmtInt(r.written) + " written.", "info");
+      if (r && r.ok) {
+        recordConnHistory(effective); // successful exports are confirmed mappings
+        showToast("Export finished: " + fmtInt(r.written) + " written.", "info");
+      }
     } catch (e) {
       setExportState({ open: true, running: false, result: { ok: false, detail: e.message, issues: [] } });
     }
@@ -1610,8 +1865,20 @@ function App() {
     }
   }
 
+  // Remount (and refit) the canvas only when the LAYER PAIR changes or when
+  // a side's fields first appear (0 -> some). Adding/removing individual
+  // fields must NOT remount — that would reset the user's pan/zoom extent.
   const canvasKey = project.source.layer + "|" + project.target.layer + "|" + project.target.mode +
-    "|" + srcFields.length + "|" + tgtFields.length;
+    "|" + (srcFields.length > 0) + "|" + (tgtFields.length > 0);
+
+  // Auto-apply learned connections once per fresh layer pair (only when the
+  // canvas has no edges at all, so user work is never touched).
+  useEffect(() => {
+    if (!srcFields.length || !tgtFields.length) return;
+    if (project.edges.length > 0) return;
+    applyHistory(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvasKey]);
 
   /* ---- render ---- */
   return (
@@ -1683,15 +1950,19 @@ function App() {
               ))}
             </select>
           )}
-          <button onClick={startNewLayer} title="Build a new target layer: union of the selected existing layer's fields and the source fields, auto-mapped by name">New layer…</button>
-          {project.target.mode === "new" ? (
+          <button
+            onClick={addUnmatchedFields}
+            title="Scan the source layer: keep your existing matches, add ALL unmatched attributes from both layers to the output schema, and auto-map them by name"
+          >Add unmatched fields</button>
+          <button
+            onClick={() => applyHistory(false)}
+            title="Wire unmapped output fields using the most common connections learned from your previously saved/exported projects"
+          >Apply history</button>
+          {project.target.mode === "new" && project.target.schema ? (
             <button
-              title="Create passthrough edges for unmapped target fields that match a source field by name"
-              onClick={() => {
-                const srcLayer = sourceSchema ? sourceSchema.layers.find((l) => l.name === project.source.layer) : null;
-                updateProject((p) => autoMapByName(p, srcLayer));
-              }}
-            >Auto-map</button>
+              onClick={() => setFieldsOpen((v) => !v)}
+              title="Show/hide the output-fields panel (add, remove, retype fields)"
+            >{fieldsOpen ? "Fields ▾" : "Fields ▸"}</button>
           ) : null}
         </div>
 
@@ -1782,12 +2053,13 @@ function App() {
           </div>
         </div>
 
-        {project.target.mode === "new" && project.target.schema ? (
+        {project.target.mode === "new" && project.target.schema && fieldsOpen ? (
           <NewLayerEditor
             project={project}
             sourceSchema={sourceSchema}
             targetSchema={targetSchema}
             updateProject={updateProject}
+            onClose={() => setFieldsOpen(false)}
           />
         ) : null}
 
@@ -1821,6 +2093,8 @@ function App() {
         preview={preview}
         project={project}
         selectedId={selectedId}
+        sourceSchema={sourceSchema}
+        targetSchema={targetSchema}
         onClose={() => setPreview(null)}
       />
       <ExportDialog
