@@ -6,6 +6,7 @@ and signatures stable):
     ExecContext, apply_op(op, params, inputs, ctx, batch_len=None)
     infer_output_type(op, params, input_types)
     PlanStep, compile_plan(project), execute_plan(plan, batch, ctx, collector=None)
+    strip_domain_dictionaries(batch_or_table), strip_domain_dictionaries_reader(reader)
 """
 from __future__ import annotations
 
@@ -41,6 +42,73 @@ _FIELD_TYPE_TO_ARROW: dict[FieldType, pa.DataType] = {
 
 def _arrow_type_for(ft: str) -> pa.DataType:
     return _FIELD_TYPE_TO_ARROW[FieldType(ft)]
+
+
+# ---------------------------------------------------------------------------
+# GDAL coded-domain dictionary decoding (applies to every source read path)
+# ---------------------------------------------------------------------------
+# GDAL's Arrow stream (what pyogrio uses for all reads) exposes a field that
+# carries a coded-value domain as a DICTIONARY-encoded array: the storage
+# buffer holds the raw stored codes (which double as dictionary positions)
+# and the attached dictionary holds the domain DESCRIPTIONS ("True"/"False"
+# etc.) — see AddDictToSchema in GDAL's ogrlayerarrow.cpp. Left as-is, the
+# descriptions leak into transforms/casts (e.g. "cannot cast 'True' to
+# int16" at export). This mapper operates on raw stored values only —
+# domains are display metadata — so every read path strips the encoding by
+# keeping the indices (== the raw codes) and dropping the description
+# dictionary.
+
+
+def _stripped_field(f: pa.Field) -> pa.Field:
+    if pa.types.is_dictionary(f.type):
+        return pa.field(f.name, f.type.index_type, nullable=True, metadata=f.metadata)
+    return f
+
+
+def _stripped_schema(schema: pa.Schema) -> pa.Schema:
+    return pa.schema([_stripped_field(f) for f in schema], metadata=schema.metadata)
+
+
+def strip_domain_dictionaries(
+    data: pa.RecordBatch | pa.Table,
+) -> pa.RecordBatch | pa.Table:
+    """Replace every dictionary-encoded column with its raw index values
+    (the stored coded-domain codes). No-op when nothing is dictionary-encoded.
+    NULL slots are preserved (the validity bitmap lives on the index array).
+    """
+    if not any(pa.types.is_dictionary(f.type) for f in data.schema):
+        return data
+    out_schema = _stripped_schema(data.schema)
+    columns: list[pa.Array | pa.ChunkedArray] = []
+    for i, f in enumerate(data.schema):
+        col = data.column(i)
+        if pa.types.is_dictionary(f.type):
+            if isinstance(col, pa.ChunkedArray):
+                col = pa.chunked_array(
+                    [c.indices for c in col.chunks], type=f.type.index_type
+                )
+            else:
+                col = col.indices
+        columns.append(col)
+    if isinstance(data, pa.RecordBatch):
+        return pa.RecordBatch.from_arrays(list(columns), schema=out_schema)
+    return pa.Table.from_arrays(list(columns), schema=out_schema)
+
+
+def strip_domain_dictionaries_reader(
+    reader: pa.RecordBatchReader,
+) -> pa.RecordBatchReader:
+    """Wrap a RecordBatchReader so every batch comes out dictionary-free.
+    Returns the reader unchanged when its schema has no dictionary fields."""
+    schema = reader.schema
+    if not any(pa.types.is_dictionary(f.type) for f in schema):
+        return reader
+
+    def _gen():
+        for batch in reader:
+            yield strip_domain_dictionaries(batch)
+
+    return pa.RecordBatchReader.from_batches(_stripped_schema(schema), _gen())
 
 
 # ---------------------------------------------------------------------------

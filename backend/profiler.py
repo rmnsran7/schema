@@ -27,6 +27,7 @@ import pyarrow as pa
 import pyogrio
 
 from backend.models import FieldProfile
+from backend.transforms import strip_domain_dictionaries_reader
 
 # --- module-level locking / running-state (shared across Profiler instances) ---
 
@@ -83,7 +84,10 @@ class Profiler:
             mtime = p.stat().st_mtime
         except OSError:
             mtime = 0.0
-        key = f"{p}|{layer}|{mtime}"
+        # "|raw1": cache format marker — bumped when profiles built from
+        # dictionary-encoded (domain-description) values became invalid, so
+        # stale caches rebuild with raw stored codes.
+        key = f"{p}|{layer}|{mtime}|raw1"
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.duckdb"
 
@@ -168,7 +172,11 @@ class Profiler:
                 read_geometry=False,
                 batch_size=65536,
             ) as (_meta, reader):
-                rbr = pa.RecordBatchReader.from_stream(reader)
+                # Strip GDAL's coded-domain dictionary encoding so stats and
+                # top_values reflect the raw stored codes, not descriptions.
+                rbr = strip_domain_dictionaries_reader(
+                    pa.RecordBatchReader.from_stream(reader)
+                )
                 # register the reader as a DuckDB relation and stream it into
                 # a table -- never materializes the full result in Python.
                 con.execute("CREATE TABLE data AS SELECT * FROM rbr")

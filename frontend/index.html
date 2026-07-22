@@ -513,7 +513,19 @@ const TargetFieldNode = React.memo(function TargetFieldNode({ data, selected }) 
   const f = data.field;
   return (
     <div className={"fnode tgt" + (selected ? " sel" : "")}>
-      <div className="fname" title={f.alias || f.name}>{f.name}</div>
+      <div className="fname" title={f.alias || f.name}>
+        {data.removable ? (
+          <input
+            type="checkbox" checked={true}
+            title="Untick to remove this field from the output"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => { e.stopPropagation(); data.onRemove(f.name); }}
+            style={{ width: "auto", marginRight: 5, verticalAlign: "middle" }}
+          />
+        ) : null}
+        {f.name}
+      </div>
       <div className="fmeta">
         <span className="badge type">{f.type}{f.type === "text" && f.length ? "(" + f.length + ")" : ""}</span>
         {f.domain ? <span className="badge dom" title={"domain: " + f.domain}>dom</span> : null}
@@ -1305,6 +1317,58 @@ function ExportDialog({
   );
 }
 
+/* ---------------- Manage fields dialog ---------------- */
+// Lists every attribute known from the source layer and/or the target
+// template layer (existing selected layer, or the current "new"-mode
+// schema), each with a checkbox showing whether it's currently in the
+// output field list. Ticking adds it (switching to "new" mode first if
+// needed, without touching any other field); unticking removes it. Purely
+// manual -- no auto-mapping is performed here, unlike "Add unmatched fields".
+
+function ManageFieldsModal({ open, onClose, candidates, isIncluded, onToggle, canModify }) {
+  if (!open) return null;
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal small" style={{ width: 420 }} onClick={(e) => e.stopPropagation()}>
+        <div className="mhead">
+          <span>Manage output fields</span>
+          <button className="xbtn" onClick={onClose}>✕</button>
+        </div>
+        <div className="mbody">
+          {!canModify ? (
+            <p className="muted" style={{ marginTop: 0 }}>
+              Open a source layer (and optionally pick a target layer) first.
+            </p>
+          ) : null}
+          {!candidates.length && canModify ? <p className="muted">No attributes found.</p> : null}
+          {candidates.map((c) => {
+            const inc = isIncluded(c.name);
+            return (
+              <label
+                key={c.name} className="frow"
+                style={{ cursor: canModify ? "pointer" : "default", opacity: canModify ? 1 : 0.5 }}
+              >
+                <input
+                  type="checkbox" checked={inc} disabled={!canModify}
+                  onChange={() => onToggle(c)}
+                  style={{ width: "auto" }}
+                />
+                <span style={{ flex: 1 }}>{c.name}</span>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  {c.inSrc && c.inTmpl ? "source + target" : c.inSrc ? "source only" : "target only"}
+                </span>
+              </label>
+            );
+          })}
+        </div>
+        <div className="mfoot">
+          <button className="primary" onClick={onClose}>Done</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- App ---------------- */
 
 function App() {
@@ -1333,6 +1397,12 @@ function App() {
   const [valOpen, setValOpen] = useState(true);
   const [srcPathInput, setSrcPathInput] = useState("");
   const [tgtPathInput, setTgtPathInput] = useState("");
+  const [manageOpen, setManageOpen] = useState(false);
+  // Loading indicators for the gdb-open / layer-select network calls.
+  const [srcLoading, setSrcLoading] = useState(false);
+  const [tgtLoading, setTgtLoading] = useState(false);
+  const [layerLoading, setLayerLoading] = useState(false);
+  const [projLoading, setProjLoading] = useState(false);
 
   const toastSeq = useRef(0);
   const profilesRef = useRef({});
@@ -1373,14 +1443,17 @@ function App() {
     setProfiles({});
     attemptsRef.current = {};
     if (!name) return;
+    setLayerLoading(true);
     try {
       // Re-open with the layer name to kick off background profiling.
       await api("/api/source/open", { gdb_path: path, layer: name });
     } catch (e) { showToast(e.message); }
+    finally { setLayerLoading(false); }
   }
 
   async function openSource() {
     if (!srcPathInput) { showToast("Enter a source .gdb path first.", "warn"); return; }
+    setSrcLoading(true);
     try {
       const sm = await api("/api/source/open", { gdb_path: srcPathInput });
       setSourceSchema(sm);
@@ -1391,18 +1464,21 @@ function App() {
         p.source.gdb_path = srcPathInput;
         if (!sm.layers.some((l) => l.name === p.source.layer)) p.source.layer = "";
       });
-      if (sm.layers.length === 1) selectSourceLayer(sm.layers[0].name, srcPathInput);
+      if (sm.layers.length === 1) await selectSourceLayer(sm.layers[0].name, srcPathInput);
     } catch (e) { showToast(e.message); }
+    finally { setSrcLoading(false); }
   }
 
   async function openTarget() {
     if (!tgtPathInput) { showToast("Enter a target .gdb path first.", "warn"); return; }
+    setTgtLoading(true);
     try {
       const sm = await api("/api/target/open", { gdb_path: tgtPathInput });
       setTargetSchema(sm);
       (sm.warnings || []).forEach((w) => showToast(w, "warn"));
       updateProject((p) => { p.target.gdb_path = tgtPathInput; });
     } catch (e) { showToast(e.message); }
+    finally { setTgtLoading(false); }
   }
 
   function selectTargetLayer(name) {
@@ -1452,11 +1528,16 @@ function App() {
     const merged = tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [];
     const seen = {};
     merged.forEach((f) => { seen[f.name.toLowerCase()] = true; });
+    // Source fields already feeding some other mapping (direct or via a
+    // transform chain) are "matched" from the user's point of view even
+    // though no target field shares their name yet — don't add a redundant
+    // raw passthrough field + auto-map for them (see usedSourceFieldsLower).
+    const usedSrc = usedSourceFieldsLower(p);
     (srcLayer ? srcLayer.fields : []).forEach((f) => {
-      if (!seen[f.name.toLowerCase()]) {
-        merged.push(JSON.parse(JSON.stringify(f)));
-        seen[f.name.toLowerCase()] = true;
-      }
+      if (seen[f.name.toLowerCase()]) return;
+      if (usedSrc[f.name.toLowerCase()]) return;
+      merged.push(JSON.parse(JSON.stringify(f)));
+      seen[f.name.toLowerCase()] = true;
     });
 
     p.target.schema = {
@@ -1486,6 +1567,71 @@ function App() {
     updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, keepName));
   }
 
+  // "Manage fields" dialog data: every attribute known from the source
+  // layer and/or the current target template (existing selected layer, or
+  // the in-progress "new"-mode schema), deduped by case-insensitive name.
+  function candidateFields() {
+    const { srcLayer, tmplLayer } = mergeInputs();
+    const byName = {};
+    (srcLayer ? srcLayer.fields : []).forEach((f) => {
+      byName[f.name.toLowerCase()] = { name: f.name, def: f, inSrc: true, inTmpl: false };
+    });
+    (tmplLayer ? tmplLayer.fields : []).forEach((f) => {
+      const k = f.name.toLowerCase();
+      if (byName[k]) byName[k].inTmpl = true;
+      else byName[k] = { name: f.name, def: f, inSrc: false, inTmpl: true };
+    });
+    return Object.keys(byName).sort().map((k) => byName[k]);
+  }
+
+  function isFieldIncluded(name) {
+    return tgtFields.some((f) => f.name.toLowerCase() === name.toLowerCase());
+  }
+
+  // Switch target.mode to "new" if it isn't already (using the currently
+  // selected existing layer, if any, as the starting field list), WITHOUT
+  // adding or auto-mapping anything else. Idempotent.
+  function ensureNewModeSchema(p) {
+    if (p.target.mode === "new" && p.target.schema) return;
+    const { tmplLayer, allDomains } = mergeInputs();
+    p.target.mode = "new";
+    p.target.gdb_path = p.target.gdb_path || tgtPathInput;
+    const name = tmplLayer ? tmplLayer.name + "_merged"
+      : (p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer"));
+    p.target.layer = name;
+    p.target.schema = {
+      name,
+      geometry_type: tmplLayer ? tmplLayer.geometry_type : "None",
+      crs: tmplLayer ? tmplLayer.crs : "",
+      feature_count: 0,
+      fields: tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [],
+    };
+    const used = {};
+    p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
+    p.target.domains = allDomains.filter((d) => used[d.name]);
+  }
+
+  // Ticking a candidate adds it to the output schema (switching to "new"
+  // mode first if needed); unticking removes it. Purely manual — no
+  // auto-mapping, so nothing else the user built is ever touched.
+  function toggleManagedField(cand) {
+    const included = isFieldIncluded(cand.name);
+    updateProject((p) => {
+      if (included) {
+        if (p.target.mode !== "new" || !p.target.schema) return; // existing-layer schema is fixed
+        const idx = p.target.schema.fields.findIndex((f) => f.name.toLowerCase() === cand.name.toLowerCase());
+        if (idx < 0) return;
+        const old = p.target.schema.fields[idx].name;
+        p.target.schema.fields.splice(idx, 1);
+        p.edges = p.edges.filter((ed) => ed.to !== "tgt:" + old);
+      } else {
+        ensureNewModeSchema(p);
+        const exists = p.target.schema.fields.some((f) => f.name.toLowerCase() === cand.name.toLowerCase());
+        if (!exists) p.target.schema.fields.push(JSON.parse(JSON.stringify(cand.def)));
+      }
+    });
+  }
+
   // "Apply history": wire every still-unmapped output field using the most
   // frequent connection (incl. transform chains) recorded from previously
   // saved/exported projects. Also runs automatically once per layer pair
@@ -1507,9 +1653,23 @@ function App() {
     }, 50);
   }
 
+  // Field names (lowercased) already used as the "from" of some edge, i.e.
+  // a source field that already feeds a direct passthrough OR a transform
+  // chain to some target. Used to keep the auto-map/merge convenience
+  // actions from fanning a source field out a second time on top of a
+  // mapping the user already built by hand.
+  function usedSourceFieldsLower(p) {
+    const used = {};
+    p.edges.forEach((e) => {
+      if (e.from && e.from.indexOf("src:") === 0) used[e.from.slice(4).toLowerCase()] = true;
+    });
+    return used;
+  }
+
   // Create a direct passthrough edge for every target-schema field that has
-  // no incoming edge yet and whose name matches a source field
-  // (case-insensitive). Existing mappings are never touched.
+  // no incoming edge yet, whose name matches a source field (case-insensitive),
+  // AND whose source field isn't already feeding some other mapping. Existing
+  // mappings (target- or source-side) are never touched.
   function autoMapByName(p, srcLayer) {
     if (!srcLayer || !p.target.schema) return;
     const srcByLower = {};
@@ -1518,10 +1678,12 @@ function App() {
     p.edges.forEach((ed) => {
       if (ed.to && ed.to.indexOf("tgt:") === 0) mappedTargets[ed.to.slice(4)] = true;
     });
+    const usedSrc = usedSourceFieldsLower(p);
     p.target.schema.fields.forEach((f) => {
       if (mappedTargets[f.name]) return;
       const srcName = srcByLower[f.name.toLowerCase()];
       if (!srcName) return;
+      if (usedSrc[srcName.toLowerCase()]) return;
       p.edges.push({ id: nextId(p.edges, "e"), from: "src:" + srcName, to: "tgt:" + f.name });
     });
   }
@@ -1613,6 +1775,20 @@ function App() {
     return m;
   }, [issues]);
 
+  // Untick the checkbox on a "new"-mode output field (canvas node) to drop
+  // it from target.schema.fields, same as the ✕ button in the Fields panel.
+  // No-op for "existing" mode (that schema is fixed, never modified).
+  const removeTargetField = useCallback((name) => {
+    updateProject((p) => {
+      if (p.target.mode !== "new" || !p.target.schema) return;
+      const idx = p.target.schema.fields.findIndex((f) => f.name === name);
+      if (idx < 0) return;
+      p.target.schema.fields.splice(idx, 1);
+      p.edges = p.edges.filter((ed) => ed.to !== "tgt:" + name);
+    });
+    setSelectedId((cur) => (cur === "tgt:" + name ? null : cur));
+  }, [updateProject]);
+
   const rfNodes = useMemo(() => {
     const nodes = [];
     srcFields.forEach((f, i) => {
@@ -1629,7 +1805,7 @@ function App() {
       nodes.push({
         id, type: "tgtField",
         position: { x: TGT_X, y: 30 + i * ROW_H },
-        data: { field: f },
+        data: { field: f, removable: project.target.mode === "new", onRemove: removeTargetField },
         draggable: false, deletable: false, selected: selectedId === id,
       });
     });
@@ -1651,7 +1827,7 @@ function App() {
       });
     });
     return nodes;
-  }, [srcFields, tgtFields, project.nodes, project.source.layer, profiles, transforms, dragPos, selectedId, nodeSev]);
+  }, [srcFields, tgtFields, project.nodes, project.source.layer, project.target.mode, profiles, transforms, dragPos, selectedId, nodeSev, removeTargetField]);
 
   const rfEdges = useMemo(() => {
     return project.edges.map((e) => {
@@ -1787,6 +1963,7 @@ function App() {
 
   async function loadProject(entry) {
     setProjList(null);
+    setProjLoading(true);
     try {
       const proj = await api("/api/project/load", { path: entry.path });
       setProject(proj);
@@ -1815,6 +1992,7 @@ function App() {
       }
       showToast("Loaded project " + (entry.name || ""), "info");
     } catch (e) { showToast(e.message); }
+    finally { setProjLoading(false); }
   }
 
   /* ---- preview / export ---- */
@@ -1880,6 +2058,8 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasKey]);
 
+  const manageFieldsCandidates = manageOpen ? candidateFields() : [];
+
   /* ---- render ---- */
   return (
     <div className="app">
@@ -1891,18 +2071,20 @@ function App() {
             className="path" type="text" placeholder="C:/data/old.gdb"
             value={srcPathInput} onChange={(e) => setSrcPathInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") openSource(); }}
+            disabled={srcLoading}
           />
-          <button onClick={openSource}>Open</button>
+          <button onClick={openSource} disabled={srcLoading}>{srcLoading ? "Opening…" : "Open"}</button>
           <select
             value={project.source.layer}
             onChange={(e) => selectSourceLayer(e.target.value)}
-            disabled={!sourceSchema}
+            disabled={!sourceSchema || srcLoading || layerLoading}
           >
             <option value="">layer…</option>
             {(sourceSchema ? sourceSchema.layers : []).map((l) => (
               <option key={l.name} value={l.name}>{l.name} ({fmtInt(l.feature_count)})</option>
             ))}
           </select>
+          {srcLoading || layerLoading ? <span className="muted">loading…</span> : null}
         </div>
 
         <div className="grp">
@@ -1924,8 +2106,10 @@ function App() {
               }
             }}
             onKeyDown={(e) => { if (e.key === "Enter") openTarget(); }}
+            disabled={tgtLoading}
           />
-          <button onClick={openTarget}>Open</button>
+          <button onClick={openTarget} disabled={tgtLoading}>{tgtLoading ? "Opening…" : "Open"}</button>
+          {tgtLoading ? <span className="muted">loading…</span> : null}
           {project.target.mode === "new" ? (
             <input
               type="text" style={{ width: 130 }} placeholder="new layer name"
@@ -1942,7 +2126,7 @@ function App() {
             <select
               value={project.target.layer}
               onChange={(e) => selectTargetLayer(e.target.value)}
-              disabled={!targetSchema}
+              disabled={!targetSchema || tgtLoading}
             >
               <option value="">layer…</option>
               {(targetSchema ? targetSchema.layers : []).map((l) => (
@@ -1952,12 +2136,16 @@ function App() {
           )}
           <button
             onClick={addUnmatchedFields}
-            title="Scan the source layer: keep your existing matches, add ALL unmatched attributes from both layers to the output schema, and auto-map them by name"
+            title="Scan the source layer: keep your existing matches, add still-unmatched (unconnected) attributes from both layers to the output schema, and auto-map the obvious ones by name"
           >Add unmatched fields</button>
           <button
             onClick={() => applyHistory(false)}
             title="Wire unmapped output fields using the most common connections learned from your previously saved/exported projects"
           >Apply history</button>
+          <button
+            onClick={() => setManageOpen(true)}
+            title="See which attributes are already in the output vs. missing, and tick/untick to add or remove them manually"
+          >Manage fields…</button>
           {project.target.mode === "new" && project.target.schema ? (
             <button
               onClick={() => setFieldsOpen((v) => !v)}
@@ -1974,7 +2162,7 @@ function App() {
           />
           <button onClick={saveProject}>Save</button>
           <div className="relwrap">
-            <button onClick={toggleLoadMenu}>Load ▾</button>
+            <button onClick={toggleLoadMenu} disabled={projLoading}>{projLoading ? "Loading…" : "Load ▾"}</button>
             {projList !== null ? (
               <div className="menu">
                 {!projList.length ? <div className="empty">No saved projects.</div> : null}
@@ -2113,6 +2301,14 @@ function App() {
           p.target.layer = v;
           if (p.target.schema) p.target.schema.name = v;
         })}
+      />
+      <ManageFieldsModal
+        open={manageOpen}
+        onClose={() => setManageOpen(false)}
+        candidates={manageFieldsCandidates}
+        isIncluded={isFieldIncluded}
+        onToggle={toggleManagedField}
+        canModify={manageFieldsCandidates.length > 0}
       />
 
       {/* toasts */}

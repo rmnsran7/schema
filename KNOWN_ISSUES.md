@@ -159,6 +159,69 @@ The ✕ button on a field row excludes it (and drops its edges); "Auto-map"
 re-runs name matching after manual edits. Verified end-to-end in the
 browser against test_data/template.gdb (scripts/make_template_gdb.py).
 
+## Coded-domain source fields arrived dictionary-encoded (owner-reported bug, fixed)
+
+Owner hit `cannot cast values for target field 'OPERABLE' from
+dictionary<values=string, indices=int16, ordered=0> to int16: Failed to
+parse string: 'True' as a scalar of type int16` on export. Root cause,
+confirmed against GDAL's `AddDictToSchema` (ogr/ogrsf_frmts/generic/ogrlayerarrow.cpp):
+when a SOURCE field has a coded-value domain, GDAL's Arrow stream — the path
+`pyogrio.raw.open_arrow` / `pyogrio.read_arrow` / `pyogrio.open_arrow` always
+uses — exposes that field as an Arrow **dictionary** array: the storage
+buffer holds the raw stored codes (which double as dictionary indices) and
+the attached dictionary holds the domain's code->description strings. Every
+transform/cast in this app expects the raw stored value, so the description
+string leaked in and broke numeric casts.
+
+Per owner instruction, this app now treats domains as SOURCE-side display
+metadata only, never storage: `backend/transforms.py::strip_domain_dictionaries`
+(and the `_reader` variant for streaming reads) replaces any dictionary-typed
+column with its raw index array (preserving nulls) before any transform runs.
+Wired into all three source-data read paths: `exporter.py` (per-batch, before
+`execute_plan`), `preview.py` (`read_arrow` result), and `profiler.py`
+(`RecordBatchReader` feeding DuckDB — cache key bumped with a `|raw1` suffix
+so pre-fix cached profiles, which would have profiled description strings
+instead of codes for any domain field, are invalidated and rebuilt).
+TARGET-side domains are unaffected: `domain_map`'s value-mapping and the
+DomainMapEditor's target-domain coded-value dropdown are unchanged; only the
+value the SOURCE side operates on changed (raw code, not description).
+
+Not execution-tested against a REAL coded domain (osgeo/arcpy unavailable in
+this dev environment, so no domain can be created in a `.gdb` here to read
+back) — verified instead by (1) reading GDAL's own C++ source for the exact
+encoding it produces, and (2) a synthetic pyarrow unit test that builds a
+`DictionaryArray` shaped exactly like GDAL's (int16 indices == raw codes,
+string dictionary == descriptions, one null) and confirms
+`strip_domain_dictionaries` recovers the codes losslessly, that the
+originally-failing cast now succeeds, and that the reader-wrapper and
+no-dictionary-present no-op paths both behave correctly. Re-verify against a
+real coded-domain gdb if osgeo/ArcGIS Pro ever becomes available here.
+
+## "Add unmatched fields" fanning a connected source field out a second time (owner-reported bug, fixed)
+
+Owner reported: after manually connecting some fields, clicking "Add
+unmatched fields" created a second, unwanted connection for a field that
+already had one. Root cause: the merge only checked whether a *target*
+field name already had an incoming edge before auto-mapping by name — it
+never checked whether the *source* field feeding an existing mapping (e.g.
+via a transform chain to a differently-named target field) was already
+"spoken for". So a source field like `ROAD_NAME` already feeding
+`trim -> upper -> tgt:ROAD_NAME_CLEAN` would ALSO get a brand new raw
+`ROAD_NAME` field added to the output schema and auto-mapped
+(`src:ROAD_NAME -> tgt:ROAD_NAME`), since no target field of that exact
+name existed yet to trip the "already mapped" check.
+
+Fixed in `frontend/index.html`: both `applyMergeToNew` (deciding which
+source-only fields to append to the schema) and `autoMapByName` (deciding
+which unmapped fields to auto-wire) now also skip any source field that
+already appears as the `from` of an existing edge (`usedSourceFieldsLower`).
+Manual drag-and-drop connections on the canvas are untouched by this
+restriction — a user can still deliberately fan a source field out to
+multiple targets by hand; only the automatic convenience actions were
+tightened. Verified with a Node.js harness replaying the exact merge/auto-map
+functions against a transform-chain scenario: before the fix, a second
+`ROAD_NAME` field + edge appeared after one click; after the fix, none does.
+
 ## Dev-harness note: phantom /api/export requests during browser testing
 
 While testing in Claude Code's embedded browser pane, POST /api/export

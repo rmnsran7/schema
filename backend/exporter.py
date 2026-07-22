@@ -59,6 +59,7 @@ from backend.transforms import (
     compile_plan,
     execute_plan,
     infer_output_type,
+    strip_domain_dictionaries,
 )
 
 BATCH_SIZE = 65536
@@ -462,7 +463,10 @@ def export(
             if batch.num_rows == 0:
                 continue
             attr_names = [n for n in batch.schema.names if n != geom_name]
-            attr_batch = batch.select(attr_names)
+            # GDAL dictionary-encodes source fields that have a coded domain
+            # (values = domain descriptions); strip that so transforms and
+            # casts see the raw stored codes, never the description strings.
+            attr_batch = strip_domain_dictionaries(batch.select(attr_names))
             ctx = ExecContext(domain_maps=ctx_domain_maps, source_batch=attr_batch)
             outputs = execute_plan(plan, attr_batch, ctx)
 

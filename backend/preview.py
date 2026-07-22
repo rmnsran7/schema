@@ -39,7 +39,12 @@ import pyarrow as pa
 import pyogrio
 
 from backend.models import MappingProject
-from backend.transforms import ExecContext, compile_plan, execute_plan
+from backend.transforms import (
+    ExecContext,
+    compile_plan,
+    execute_plan,
+    strip_domain_dictionaries,
+)
 
 
 def _json_safe_scalar(v: Any) -> Any:
@@ -67,6 +72,9 @@ def _read_first_n_rows(gdb_path: str, layer: str, n: int) -> pa.RecordBatch:
     _meta, table = pyogrio.read_arrow(
         gdb_path, layer=layer, read_geometry=False, max_features=n
     )
+    # Coded-domain fields arrive dictionary-encoded from GDAL (values are the
+    # domain descriptions); strip to the raw stored codes before transforms.
+    table = strip_domain_dictionaries(table)
     table = table.combine_chunks()
     batches = table.to_batches()
     if not batches:

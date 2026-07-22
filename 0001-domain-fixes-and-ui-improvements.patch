@@ -1,0 +1,713 @@
+From f523ea65187fbea5df79a5e5c2dea1b5768c2b63 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 22 Jul 2026 03:15:49 +0000
+Subject: [PATCH] Fix domain-dictionary export crash and unmatched-fields
+ duplication; add field checkboxes, manage-fields dialog, and loading
+ indicators
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Strip GDAL's coded-domain dictionary encoding on every source read path
+  (exporter, preview, profiler) so transforms/casts operate on raw stored
+  codes instead of domain description strings ("True"/"False"), fixing the
+  int16 cast crash on export. Source-side domains stay display-only (shown
+  as label + raw value in the domain map editor); target-side domains are
+  unchanged.
+- Fix "Add unmatched fields" creating a redundant field + connection for a
+  source field that already fed a differently-named target via a transform
+  chain; both the merge and the auto-map-by-name step now skip source
+  fields already used by an existing edge.
+- Add a checkbox directly on each output field's canvas node ("new" mode)
+  to remove it without opening the side panel.
+- Add a "Manage fields…" dialog listing every attribute from the source
+  and/or target template with a checkbox showing whether it's in the
+  output schema, so fields can be added or removed manually without
+  touching existing mappings.
+- Show a loading indicator (disabled inputs + "Opening…"/"Loading…" labels)
+  while opening a source/target gdb, selecting a source layer, or loading
+  a saved project.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MfkcZmgCoxdQ4GQK9FxAxy
+---
+ KNOWN_ISSUES.md       |  63 ++++++++++++
+ backend/exporter.py   |   6 +-
+ backend/preview.py    |  10 +-
+ backend/profiler.py   |  12 ++-
+ backend/transforms.py |  68 +++++++++++++
+ frontend/index.html   | 228 +++++++++++++++++++++++++++++++++++++++---
+ 6 files changed, 367 insertions(+), 20 deletions(-)
+
+diff --git a/KNOWN_ISSUES.md b/KNOWN_ISSUES.md
+index 81ebaff..711f0d0 100644
+--- a/KNOWN_ISSUES.md
++++ b/KNOWN_ISSUES.md
+@@ -159,6 +159,69 @@ The ✕ button on a field row excludes it (and drops its edges); "Auto-map"
+ re-runs name matching after manual edits. Verified end-to-end in the
+ browser against test_data/template.gdb (scripts/make_template_gdb.py).
+ 
++## Coded-domain source fields arrived dictionary-encoded (owner-reported bug, fixed)
++
++Owner hit `cannot cast values for target field 'OPERABLE' from
++dictionary<values=string, indices=int16, ordered=0> to int16: Failed to
++parse string: 'True' as a scalar of type int16` on export. Root cause,
++confirmed against GDAL's `AddDictToSchema` (ogr/ogrsf_frmts/generic/ogrlayerarrow.cpp):
++when a SOURCE field has a coded-value domain, GDAL's Arrow stream — the path
++`pyogrio.raw.open_arrow` / `pyogrio.read_arrow` / `pyogrio.open_arrow` always
++uses — exposes that field as an Arrow **dictionary** array: the storage
++buffer holds the raw stored codes (which double as dictionary indices) and
++the attached dictionary holds the domain's code->description strings. Every
++transform/cast in this app expects the raw stored value, so the description
++string leaked in and broke numeric casts.
++
++Per owner instruction, this app now treats domains as SOURCE-side display
++metadata only, never storage: `backend/transforms.py::strip_domain_dictionaries`
++(and the `_reader` variant for streaming reads) replaces any dictionary-typed
++column with its raw index array (preserving nulls) before any transform runs.
++Wired into all three source-data read paths: `exporter.py` (per-batch, before
++`execute_plan`), `preview.py` (`read_arrow` result), and `profiler.py`
++(`RecordBatchReader` feeding DuckDB — cache key bumped with a `|raw1` suffix
++so pre-fix cached profiles, which would have profiled description strings
++instead of codes for any domain field, are invalidated and rebuilt).
++TARGET-side domains are unaffected: `domain_map`'s value-mapping and the
++DomainMapEditor's target-domain coded-value dropdown are unchanged; only the
++value the SOURCE side operates on changed (raw code, not description).
++
++Not execution-tested against a REAL coded domain (osgeo/arcpy unavailable in
++this dev environment, so no domain can be created in a `.gdb` here to read
++back) — verified instead by (1) reading GDAL's own C++ source for the exact
++encoding it produces, and (2) a synthetic pyarrow unit test that builds a
++`DictionaryArray` shaped exactly like GDAL's (int16 indices == raw codes,
++string dictionary == descriptions, one null) and confirms
++`strip_domain_dictionaries` recovers the codes losslessly, that the
++originally-failing cast now succeeds, and that the reader-wrapper and
++no-dictionary-present no-op paths both behave correctly. Re-verify against a
++real coded-domain gdb if osgeo/ArcGIS Pro ever becomes available here.
++
++## "Add unmatched fields" fanning a connected source field out a second time (owner-reported bug, fixed)
++
++Owner reported: after manually connecting some fields, clicking "Add
++unmatched fields" created a second, unwanted connection for a field that
++already had one. Root cause: the merge only checked whether a *target*
++field name already had an incoming edge before auto-mapping by name — it
++never checked whether the *source* field feeding an existing mapping (e.g.
++via a transform chain to a differently-named target field) was already
++"spoken for". So a source field like `ROAD_NAME` already feeding
++`trim -> upper -> tgt:ROAD_NAME_CLEAN` would ALSO get a brand new raw
++`ROAD_NAME` field added to the output schema and auto-mapped
++(`src:ROAD_NAME -> tgt:ROAD_NAME`), since no target field of that exact
++name existed yet to trip the "already mapped" check.
++
++Fixed in `frontend/index.html`: both `applyMergeToNew` (deciding which
++source-only fields to append to the schema) and `autoMapByName` (deciding
++which unmapped fields to auto-wire) now also skip any source field that
++already appears as the `from` of an existing edge (`usedSourceFieldsLower`).
++Manual drag-and-drop connections on the canvas are untouched by this
++restriction — a user can still deliberately fan a source field out to
++multiple targets by hand; only the automatic convenience actions were
++tightened. Verified with a Node.js harness replaying the exact merge/auto-map
++functions against a transform-chain scenario: before the fix, a second
++`ROAD_NAME` field + edge appeared after one click; after the fix, none does.
++
+ ## Dev-harness note: phantom /api/export requests during browser testing
+ 
+ While testing in Claude Code's embedded browser pane, POST /api/export
+diff --git a/backend/exporter.py b/backend/exporter.py
+index afd2193..695104e 100644
+--- a/backend/exporter.py
++++ b/backend/exporter.py
+@@ -59,6 +59,7 @@ from backend.transforms import (
+     compile_plan,
+     execute_plan,
+     infer_output_type,
++    strip_domain_dictionaries,
+ )
+ 
+ BATCH_SIZE = 65536
+@@ -462,7 +463,10 @@ def export(
+             if batch.num_rows == 0:
+                 continue
+             attr_names = [n for n in batch.schema.names if n != geom_name]
+-            attr_batch = batch.select(attr_names)
++            # GDAL dictionary-encodes source fields that have a coded domain
++            # (values = domain descriptions); strip that so transforms and
++            # casts see the raw stored codes, never the description strings.
++            attr_batch = strip_domain_dictionaries(batch.select(attr_names))
+             ctx = ExecContext(domain_maps=ctx_domain_maps, source_batch=attr_batch)
+             outputs = execute_plan(plan, attr_batch, ctx)
+ 
+diff --git a/backend/preview.py b/backend/preview.py
+index 7501663..d6a811b 100644
+--- a/backend/preview.py
++++ b/backend/preview.py
+@@ -39,7 +39,12 @@ import pyarrow as pa
+ import pyogrio
+ 
+ from backend.models import MappingProject
+-from backend.transforms import ExecContext, compile_plan, execute_plan
++from backend.transforms import (
++    ExecContext,
++    compile_plan,
++    execute_plan,
++    strip_domain_dictionaries,
++)
+ 
+ 
+ def _json_safe_scalar(v: Any) -> Any:
+@@ -67,6 +72,9 @@ def _read_first_n_rows(gdb_path: str, layer: str, n: int) -> pa.RecordBatch:
+     _meta, table = pyogrio.read_arrow(
+         gdb_path, layer=layer, read_geometry=False, max_features=n
+     )
++    # Coded-domain fields arrive dictionary-encoded from GDAL (values are the
++    # domain descriptions); strip to the raw stored codes before transforms.
++    table = strip_domain_dictionaries(table)
+     table = table.combine_chunks()
+     batches = table.to_batches()
+     if not batches:
+diff --git a/backend/profiler.py b/backend/profiler.py
+index 0c829b3..4f25209 100644
+--- a/backend/profiler.py
++++ b/backend/profiler.py
+@@ -27,6 +27,7 @@ import pyarrow as pa
+ import pyogrio
+ 
+ from backend.models import FieldProfile
++from backend.transforms import strip_domain_dictionaries_reader
+ 
+ # --- module-level locking / running-state (shared across Profiler instances) ---
+ 
+@@ -83,7 +84,10 @@ class Profiler:
+             mtime = p.stat().st_mtime
+         except OSError:
+             mtime = 0.0
+-        key = f"{p}|{layer}|{mtime}"
++        # "|raw1": cache format marker — bumped when profiles built from
++        # dictionary-encoded (domain-description) values became invalid, so
++        # stale caches rebuild with raw stored codes.
++        key = f"{p}|{layer}|{mtime}|raw1"
+         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+         return self.cache_dir / f"{digest}.duckdb"
+ 
+@@ -168,7 +172,11 @@ class Profiler:
+                 read_geometry=False,
+                 batch_size=65536,
+             ) as (_meta, reader):
+-                rbr = pa.RecordBatchReader.from_stream(reader)
++                # Strip GDAL's coded-domain dictionary encoding so stats and
++                # top_values reflect the raw stored codes, not descriptions.
++                rbr = strip_domain_dictionaries_reader(
++                    pa.RecordBatchReader.from_stream(reader)
++                )
+                 # register the reader as a DuckDB relation and stream it into
+                 # a table -- never materializes the full result in Python.
+                 con.execute("CREATE TABLE data AS SELECT * FROM rbr")
+diff --git a/backend/transforms.py b/backend/transforms.py
+index 35df16e..4a19233 100644
+--- a/backend/transforms.py
++++ b/backend/transforms.py
+@@ -6,6 +6,7 @@ and signatures stable):
+     ExecContext, apply_op(op, params, inputs, ctx, batch_len=None)
+     infer_output_type(op, params, input_types)
+     PlanStep, compile_plan(project), execute_plan(plan, batch, ctx, collector=None)
++    strip_domain_dictionaries(batch_or_table), strip_domain_dictionaries_reader(reader)
+ """
+ from __future__ import annotations
+ 
+@@ -43,6 +44,73 @@ def _arrow_type_for(ft: str) -> pa.DataType:
+     return _FIELD_TYPE_TO_ARROW[FieldType(ft)]
+ 
+ 
++# ---------------------------------------------------------------------------
++# GDAL coded-domain dictionary decoding (applies to every source read path)
++# ---------------------------------------------------------------------------
++# GDAL's Arrow stream (what pyogrio uses for all reads) exposes a field that
++# carries a coded-value domain as a DICTIONARY-encoded array: the storage
++# buffer holds the raw stored codes (which double as dictionary positions)
++# and the attached dictionary holds the domain DESCRIPTIONS ("True"/"False"
++# etc.) — see AddDictToSchema in GDAL's ogrlayerarrow.cpp. Left as-is, the
++# descriptions leak into transforms/casts (e.g. "cannot cast 'True' to
++# int16" at export). This mapper operates on raw stored values only —
++# domains are display metadata — so every read path strips the encoding by
++# keeping the indices (== the raw codes) and dropping the description
++# dictionary.
++
++
++def _stripped_field(f: pa.Field) -> pa.Field:
++    if pa.types.is_dictionary(f.type):
++        return pa.field(f.name, f.type.index_type, nullable=True, metadata=f.metadata)
++    return f
++
++
++def _stripped_schema(schema: pa.Schema) -> pa.Schema:
++    return pa.schema([_stripped_field(f) for f in schema], metadata=schema.metadata)
++
++
++def strip_domain_dictionaries(
++    data: pa.RecordBatch | pa.Table,
++) -> pa.RecordBatch | pa.Table:
++    """Replace every dictionary-encoded column with its raw index values
++    (the stored coded-domain codes). No-op when nothing is dictionary-encoded.
++    NULL slots are preserved (the validity bitmap lives on the index array).
++    """
++    if not any(pa.types.is_dictionary(f.type) for f in data.schema):
++        return data
++    out_schema = _stripped_schema(data.schema)
++    columns: list[pa.Array | pa.ChunkedArray] = []
++    for i, f in enumerate(data.schema):
++        col = data.column(i)
++        if pa.types.is_dictionary(f.type):
++            if isinstance(col, pa.ChunkedArray):
++                col = pa.chunked_array(
++                    [c.indices for c in col.chunks], type=f.type.index_type
++                )
++            else:
++                col = col.indices
++        columns.append(col)
++    if isinstance(data, pa.RecordBatch):
++        return pa.RecordBatch.from_arrays(list(columns), schema=out_schema)
++    return pa.Table.from_arrays(list(columns), schema=out_schema)
++
++
++def strip_domain_dictionaries_reader(
++    reader: pa.RecordBatchReader,
++) -> pa.RecordBatchReader:
++    """Wrap a RecordBatchReader so every batch comes out dictionary-free.
++    Returns the reader unchanged when its schema has no dictionary fields."""
++    schema = reader.schema
++    if not any(pa.types.is_dictionary(f.type) for f in schema):
++        return reader
++
++    def _gen():
++        for batch in reader:
++            yield strip_domain_dictionaries(batch)
++
++    return pa.RecordBatchReader.from_batches(_stripped_schema(schema), _gen())
++
++
+ # ---------------------------------------------------------------------------
+ # Registry
+ # ---------------------------------------------------------------------------
+diff --git a/frontend/index.html b/frontend/index.html
+index c74311d..1ed77df 100644
+--- a/frontend/index.html
++++ b/frontend/index.html
+@@ -513,7 +513,19 @@ const TargetFieldNode = React.memo(function TargetFieldNode({ data, selected })
+   const f = data.field;
+   return (
+     <div className={"fnode tgt" + (selected ? " sel" : "")}>
+-      <div className="fname" title={f.alias || f.name}>{f.name}</div>
++      <div className="fname" title={f.alias || f.name}>
++        {data.removable ? (
++          <input
++            type="checkbox" checked={true}
++            title="Untick to remove this field from the output"
++            onMouseDown={(e) => e.stopPropagation()}
++            onClick={(e) => e.stopPropagation()}
++            onChange={(e) => { e.stopPropagation(); data.onRemove(f.name); }}
++            style={{ width: "auto", marginRight: 5, verticalAlign: "middle" }}
++          />
++        ) : null}
++        {f.name}
++      </div>
+       <div className="fmeta">
+         <span className="badge type">{f.type}{f.type === "text" && f.length ? "(" + f.length + ")" : ""}</span>
+         {f.domain ? <span className="badge dom" title={"domain: " + f.domain}>dom</span> : null}
+@@ -1305,6 +1317,58 @@ function ExportDialog({
+   );
+ }
+ 
++/* ---------------- Manage fields dialog ---------------- */
++// Lists every attribute known from the source layer and/or the target
++// template layer (existing selected layer, or the current "new"-mode
++// schema), each with a checkbox showing whether it's currently in the
++// output field list. Ticking adds it (switching to "new" mode first if
++// needed, without touching any other field); unticking removes it. Purely
++// manual -- no auto-mapping is performed here, unlike "Add unmatched fields".
++
++function ManageFieldsModal({ open, onClose, candidates, isIncluded, onToggle, canModify }) {
++  if (!open) return null;
++  return (
++    <div className="overlay" onClick={onClose}>
++      <div className="modal small" style={{ width: 420 }} onClick={(e) => e.stopPropagation()}>
++        <div className="mhead">
++          <span>Manage output fields</span>
++          <button className="xbtn" onClick={onClose}>✕</button>
++        </div>
++        <div className="mbody">
++          {!canModify ? (
++            <p className="muted" style={{ marginTop: 0 }}>
++              Open a source layer (and optionally pick a target layer) first.
++            </p>
++          ) : null}
++          {!candidates.length && canModify ? <p className="muted">No attributes found.</p> : null}
++          {candidates.map((c) => {
++            const inc = isIncluded(c.name);
++            return (
++              <label
++                key={c.name} className="frow"
++                style={{ cursor: canModify ? "pointer" : "default", opacity: canModify ? 1 : 0.5 }}
++              >
++                <input
++                  type="checkbox" checked={inc} disabled={!canModify}
++                  onChange={() => onToggle(c)}
++                  style={{ width: "auto" }}
++                />
++                <span style={{ flex: 1 }}>{c.name}</span>
++                <span className="muted" style={{ fontSize: 11 }}>
++                  {c.inSrc && c.inTmpl ? "source + target" : c.inSrc ? "source only" : "target only"}
++                </span>
++              </label>
++            );
++          })}
++        </div>
++        <div className="mfoot">
++          <button className="primary" onClick={onClose}>Done</button>
++        </div>
++      </div>
++    </div>
++  );
++}
++
+ /* ---------------- App ---------------- */
+ 
+ function App() {
+@@ -1333,6 +1397,12 @@ function App() {
+   const [valOpen, setValOpen] = useState(true);
+   const [srcPathInput, setSrcPathInput] = useState("");
+   const [tgtPathInput, setTgtPathInput] = useState("");
++  const [manageOpen, setManageOpen] = useState(false);
++  // Loading indicators for the gdb-open / layer-select network calls.
++  const [srcLoading, setSrcLoading] = useState(false);
++  const [tgtLoading, setTgtLoading] = useState(false);
++  const [layerLoading, setLayerLoading] = useState(false);
++  const [projLoading, setProjLoading] = useState(false);
+ 
+   const toastSeq = useRef(0);
+   const profilesRef = useRef({});
+@@ -1373,14 +1443,17 @@ function App() {
+     setProfiles({});
+     attemptsRef.current = {};
+     if (!name) return;
++    setLayerLoading(true);
+     try {
+       // Re-open with the layer name to kick off background profiling.
+       await api("/api/source/open", { gdb_path: path, layer: name });
+     } catch (e) { showToast(e.message); }
++    finally { setLayerLoading(false); }
+   }
+ 
+   async function openSource() {
+     if (!srcPathInput) { showToast("Enter a source .gdb path first.", "warn"); return; }
++    setSrcLoading(true);
+     try {
+       const sm = await api("/api/source/open", { gdb_path: srcPathInput });
+       setSourceSchema(sm);
+@@ -1391,18 +1464,21 @@ function App() {
+         p.source.gdb_path = srcPathInput;
+         if (!sm.layers.some((l) => l.name === p.source.layer)) p.source.layer = "";
+       });
+-      if (sm.layers.length === 1) selectSourceLayer(sm.layers[0].name, srcPathInput);
++      if (sm.layers.length === 1) await selectSourceLayer(sm.layers[0].name, srcPathInput);
+     } catch (e) { showToast(e.message); }
++    finally { setSrcLoading(false); }
+   }
+ 
+   async function openTarget() {
+     if (!tgtPathInput) { showToast("Enter a target .gdb path first.", "warn"); return; }
++    setTgtLoading(true);
+     try {
+       const sm = await api("/api/target/open", { gdb_path: tgtPathInput });
+       setTargetSchema(sm);
+       (sm.warnings || []).forEach((w) => showToast(w, "warn"));
+       updateProject((p) => { p.target.gdb_path = tgtPathInput; });
+     } catch (e) { showToast(e.message); }
++    finally { setTgtLoading(false); }
+   }
+ 
+   function selectTargetLayer(name) {
+@@ -1452,11 +1528,16 @@ function App() {
+     const merged = tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [];
+     const seen = {};
+     merged.forEach((f) => { seen[f.name.toLowerCase()] = true; });
++    // Source fields already feeding some other mapping (direct or via a
++    // transform chain) are "matched" from the user's point of view even
++    // though no target field shares their name yet — don't add a redundant
++    // raw passthrough field + auto-map for them (see usedSourceFieldsLower).
++    const usedSrc = usedSourceFieldsLower(p);
+     (srcLayer ? srcLayer.fields : []).forEach((f) => {
+-      if (!seen[f.name.toLowerCase()]) {
+-        merged.push(JSON.parse(JSON.stringify(f)));
+-        seen[f.name.toLowerCase()] = true;
+-      }
++      if (seen[f.name.toLowerCase()]) return;
++      if (usedSrc[f.name.toLowerCase()]) return;
++      merged.push(JSON.parse(JSON.stringify(f)));
++      seen[f.name.toLowerCase()] = true;
+     });
+ 
+     p.target.schema = {
+@@ -1486,6 +1567,71 @@ function App() {
+     updateProject((p) => applyMergeToNew(p, srcLayer, tmplLayer, allDomains, keepName));
+   }
+ 
++  // "Manage fields" dialog data: every attribute known from the source
++  // layer and/or the current target template (existing selected layer, or
++  // the in-progress "new"-mode schema), deduped by case-insensitive name.
++  function candidateFields() {
++    const { srcLayer, tmplLayer } = mergeInputs();
++    const byName = {};
++    (srcLayer ? srcLayer.fields : []).forEach((f) => {
++      byName[f.name.toLowerCase()] = { name: f.name, def: f, inSrc: true, inTmpl: false };
++    });
++    (tmplLayer ? tmplLayer.fields : []).forEach((f) => {
++      const k = f.name.toLowerCase();
++      if (byName[k]) byName[k].inTmpl = true;
++      else byName[k] = { name: f.name, def: f, inSrc: false, inTmpl: true };
++    });
++    return Object.keys(byName).sort().map((k) => byName[k]);
++  }
++
++  function isFieldIncluded(name) {
++    return tgtFields.some((f) => f.name.toLowerCase() === name.toLowerCase());
++  }
++
++  // Switch target.mode to "new" if it isn't already (using the currently
++  // selected existing layer, if any, as the starting field list), WITHOUT
++  // adding or auto-mapping anything else. Idempotent.
++  function ensureNewModeSchema(p) {
++    if (p.target.mode === "new" && p.target.schema) return;
++    const { tmplLayer, allDomains } = mergeInputs();
++    p.target.mode = "new";
++    p.target.gdb_path = p.target.gdb_path || tgtPathInput;
++    const name = tmplLayer ? tmplLayer.name + "_merged"
++      : (p.target.layer || (p.source.layer ? p.source.layer + "_new" : "NewLayer"));
++    p.target.layer = name;
++    p.target.schema = {
++      name,
++      geometry_type: tmplLayer ? tmplLayer.geometry_type : "None",
++      crs: tmplLayer ? tmplLayer.crs : "",
++      feature_count: 0,
++      fields: tmplLayer ? JSON.parse(JSON.stringify(tmplLayer.fields)) : [],
++    };
++    const used = {};
++    p.target.schema.fields.forEach((f) => { if (f.domain) used[f.domain] = true; });
++    p.target.domains = allDomains.filter((d) => used[d.name]);
++  }
++
++  // Ticking a candidate adds it to the output schema (switching to "new"
++  // mode first if needed); unticking removes it. Purely manual — no
++  // auto-mapping, so nothing else the user built is ever touched.
++  function toggleManagedField(cand) {
++    const included = isFieldIncluded(cand.name);
++    updateProject((p) => {
++      if (included) {
++        if (p.target.mode !== "new" || !p.target.schema) return; // existing-layer schema is fixed
++        const idx = p.target.schema.fields.findIndex((f) => f.name.toLowerCase() === cand.name.toLowerCase());
++        if (idx < 0) return;
++        const old = p.target.schema.fields[idx].name;
++        p.target.schema.fields.splice(idx, 1);
++        p.edges = p.edges.filter((ed) => ed.to !== "tgt:" + old);
++      } else {
++        ensureNewModeSchema(p);
++        const exists = p.target.schema.fields.some((f) => f.name.toLowerCase() === cand.name.toLowerCase());
++        if (!exists) p.target.schema.fields.push(JSON.parse(JSON.stringify(cand.def)));
++      }
++    });
++  }
++
+   // "Apply history": wire every still-unmapped output field using the most
+   // frequent connection (incl. transform chains) recorded from previously
+   // saved/exported projects. Also runs automatically once per layer pair
+@@ -1507,9 +1653,23 @@ function App() {
+     }, 50);
+   }
+ 
++  // Field names (lowercased) already used as the "from" of some edge, i.e.
++  // a source field that already feeds a direct passthrough OR a transform
++  // chain to some target. Used to keep the auto-map/merge convenience
++  // actions from fanning a source field out a second time on top of a
++  // mapping the user already built by hand.
++  function usedSourceFieldsLower(p) {
++    const used = {};
++    p.edges.forEach((e) => {
++      if (e.from && e.from.indexOf("src:") === 0) used[e.from.slice(4).toLowerCase()] = true;
++    });
++    return used;
++  }
++
+   // Create a direct passthrough edge for every target-schema field that has
+-  // no incoming edge yet and whose name matches a source field
+-  // (case-insensitive). Existing mappings are never touched.
++  // no incoming edge yet, whose name matches a source field (case-insensitive),
++  // AND whose source field isn't already feeding some other mapping. Existing
++  // mappings (target- or source-side) are never touched.
+   function autoMapByName(p, srcLayer) {
+     if (!srcLayer || !p.target.schema) return;
+     const srcByLower = {};
+@@ -1518,10 +1678,12 @@ function App() {
+     p.edges.forEach((ed) => {
+       if (ed.to && ed.to.indexOf("tgt:") === 0) mappedTargets[ed.to.slice(4)] = true;
+     });
++    const usedSrc = usedSourceFieldsLower(p);
+     p.target.schema.fields.forEach((f) => {
+       if (mappedTargets[f.name]) return;
+       const srcName = srcByLower[f.name.toLowerCase()];
+       if (!srcName) return;
++      if (usedSrc[srcName.toLowerCase()]) return;
+       p.edges.push({ id: nextId(p.edges, "e"), from: "src:" + srcName, to: "tgt:" + f.name });
+     });
+   }
+@@ -1613,6 +1775,20 @@ function App() {
+     return m;
+   }, [issues]);
+ 
++  // Untick the checkbox on a "new"-mode output field (canvas node) to drop
++  // it from target.schema.fields, same as the ✕ button in the Fields panel.
++  // No-op for "existing" mode (that schema is fixed, never modified).
++  const removeTargetField = useCallback((name) => {
++    updateProject((p) => {
++      if (p.target.mode !== "new" || !p.target.schema) return;
++      const idx = p.target.schema.fields.findIndex((f) => f.name === name);
++      if (idx < 0) return;
++      p.target.schema.fields.splice(idx, 1);
++      p.edges = p.edges.filter((ed) => ed.to !== "tgt:" + name);
++    });
++    setSelectedId((cur) => (cur === "tgt:" + name ? null : cur));
++  }, [updateProject]);
++
+   const rfNodes = useMemo(() => {
+     const nodes = [];
+     srcFields.forEach((f, i) => {
+@@ -1629,7 +1805,7 @@ function App() {
+       nodes.push({
+         id, type: "tgtField",
+         position: { x: TGT_X, y: 30 + i * ROW_H },
+-        data: { field: f },
++        data: { field: f, removable: project.target.mode === "new", onRemove: removeTargetField },
+         draggable: false, deletable: false, selected: selectedId === id,
+       });
+     });
+@@ -1651,7 +1827,7 @@ function App() {
+       });
+     });
+     return nodes;
+-  }, [srcFields, tgtFields, project.nodes, project.source.layer, profiles, transforms, dragPos, selectedId, nodeSev]);
++  }, [srcFields, tgtFields, project.nodes, project.source.layer, project.target.mode, profiles, transforms, dragPos, selectedId, nodeSev, removeTargetField]);
+ 
+   const rfEdges = useMemo(() => {
+     return project.edges.map((e) => {
+@@ -1787,6 +1963,7 @@ function App() {
+ 
+   async function loadProject(entry) {
+     setProjList(null);
++    setProjLoading(true);
+     try {
+       const proj = await api("/api/project/load", { path: entry.path });
+       setProject(proj);
+@@ -1815,6 +1992,7 @@ function App() {
+       }
+       showToast("Loaded project " + (entry.name || ""), "info");
+     } catch (e) { showToast(e.message); }
++    finally { setProjLoading(false); }
+   }
+ 
+   /* ---- preview / export ---- */
+@@ -1880,6 +2058,8 @@ function App() {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [canvasKey]);
+ 
++  const manageFieldsCandidates = manageOpen ? candidateFields() : [];
++
+   /* ---- render ---- */
+   return (
+     <div className="app">
+@@ -1891,18 +2071,20 @@ function App() {
+             className="path" type="text" placeholder="C:/data/old.gdb"
+             value={srcPathInput} onChange={(e) => setSrcPathInput(e.target.value)}
+             onKeyDown={(e) => { if (e.key === "Enter") openSource(); }}
++            disabled={srcLoading}
+           />
+-          <button onClick={openSource}>Open</button>
++          <button onClick={openSource} disabled={srcLoading}>{srcLoading ? "Opening…" : "Open"}</button>
+           <select
+             value={project.source.layer}
+             onChange={(e) => selectSourceLayer(e.target.value)}
+-            disabled={!sourceSchema}
++            disabled={!sourceSchema || srcLoading || layerLoading}
+           >
+             <option value="">layer…</option>
+             {(sourceSchema ? sourceSchema.layers : []).map((l) => (
+               <option key={l.name} value={l.name}>{l.name} ({fmtInt(l.feature_count)})</option>
+             ))}
+           </select>
++          {srcLoading || layerLoading ? <span className="muted">loading…</span> : null}
+         </div>
+ 
+         <div className="grp">
+@@ -1924,8 +2106,10 @@ function App() {
+               }
+             }}
+             onKeyDown={(e) => { if (e.key === "Enter") openTarget(); }}
++            disabled={tgtLoading}
+           />
+-          <button onClick={openTarget}>Open</button>
++          <button onClick={openTarget} disabled={tgtLoading}>{tgtLoading ? "Opening…" : "Open"}</button>
++          {tgtLoading ? <span className="muted">loading…</span> : null}
+           {project.target.mode === "new" ? (
+             <input
+               type="text" style={{ width: 130 }} placeholder="new layer name"
+@@ -1942,7 +2126,7 @@ function App() {
+             <select
+               value={project.target.layer}
+               onChange={(e) => selectTargetLayer(e.target.value)}
+-              disabled={!targetSchema}
++              disabled={!targetSchema || tgtLoading}
+             >
+               <option value="">layer…</option>
+               {(targetSchema ? targetSchema.layers : []).map((l) => (
+@@ -1952,12 +2136,16 @@ function App() {
+           )}
+           <button
+             onClick={addUnmatchedFields}
+-            title="Scan the source layer: keep your existing matches, add ALL unmatched attributes from both layers to the output schema, and auto-map them by name"
++            title="Scan the source layer: keep your existing matches, add still-unmatched (unconnected) attributes from both layers to the output schema, and auto-map the obvious ones by name"
+           >Add unmatched fields</button>
+           <button
+             onClick={() => applyHistory(false)}
+             title="Wire unmapped output fields using the most common connections learned from your previously saved/exported projects"
+           >Apply history</button>
++          <button
++            onClick={() => setManageOpen(true)}
++            title="See which attributes are already in the output vs. missing, and tick/untick to add or remove them manually"
++          >Manage fields…</button>
+           {project.target.mode === "new" && project.target.schema ? (
+             <button
+               onClick={() => setFieldsOpen((v) => !v)}
+@@ -1974,7 +2162,7 @@ function App() {
+           />
+           <button onClick={saveProject}>Save</button>
+           <div className="relwrap">
+-            <button onClick={toggleLoadMenu}>Load ▾</button>
++            <button onClick={toggleLoadMenu} disabled={projLoading}>{projLoading ? "Loading…" : "Load ▾"}</button>
+             {projList !== null ? (
+               <div className="menu">
+                 {!projList.length ? <div className="empty">No saved projects.</div> : null}
+@@ -2114,6 +2302,14 @@ function App() {
+           if (p.target.schema) p.target.schema.name = v;
+         })}
+       />
++      <ManageFieldsModal
++        open={manageOpen}
++        onClose={() => setManageOpen(false)}
++        candidates={manageFieldsCandidates}
++        isIncluded={isFieldIncluded}
++        onToggle={toggleManagedField}
++        canModify={manageFieldsCandidates.length > 0}
++      />
+ 
+       {/* toasts */}
+       <div className="toasts">
+-- 
+2.43.0
+
